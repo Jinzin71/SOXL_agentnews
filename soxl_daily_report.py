@@ -1256,6 +1256,20 @@ def scenario_analysis(soxl, macro, earnings):
 
 
 
+
+def target_dates(now_utc: datetime) -> tuple[dt.date, dt.date]:
+    """Return current and next U.S. trading dates (weekend-aware)."""
+    now_et = now_utc.astimezone(ET)
+    today = now_et.date()
+    if today.weekday() == 5:
+        today += dt.timedelta(days=2)
+    elif today.weekday() == 6:
+        today += dt.timedelta(days=1)
+    next_trade = today + dt.timedelta(days=1)
+    while next_trade.weekday() >= 5:
+        next_trade += dt.timedelta(days=1)
+    return today, next_trade
+
 def build_report(
     soxl,
     macro,
