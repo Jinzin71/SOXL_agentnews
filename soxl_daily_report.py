@@ -17,14 +17,11 @@ Secrets are read ONLY from environment variables / GitHub Actions Secrets.
 from __future__ import annotations
 
 import datetime as dt
-import io
 import json
 import math
 import os
 import re
 import sys
-import time
-import xml.etree.ElementTree as ETXML
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from dataclasses import dataclass
@@ -49,8 +46,7 @@ KAKAO_SEND_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
 
 SOXL = "SOXL"
 MACRO_TICKERS = {
-    # 2Y is NOT fetched from Yahoo ^IRX anymore.
-    # ^IRX is a 13-week Treasury bill yield, not the 2-year Treasury yield.
+    "2Y Treasury": "^IRX",       # 13-week proxy when direct 2Y is unavailable
     "10Y Treasury": "^TNX",
     "DXY": "DX-Y.NYB",
     "Oil": "CL=F",
@@ -59,482 +55,131 @@ MACRO_TICKERS = {
     "VIX": "^VIX",
 }
 
-# Primary source: U.S. Treasury official Daily Treasury Par Yield Curve.
-# Fallback source: FRED DGS2 (2-Year Constant Maturity Treasury yield).
-#
-# We deliberately do NOT use Yahoo ^IRX because ^IRX is a 13-week Treasury
-# bill yield, not the 2-year Treasury yield.
-# Official U.S. Treasury Daily Treasury Par Yield Curve XML feed.
-# This is more robust than scraping the HTML table because the Treasury
-# explicitly provides an XML endpoint for programmatic access.
-TREASURY_XML_BASE = (
-    "https://home.treasury.gov/resource-center/data-chart-center/"
-    "interest-rates/pages/xml"
-)
-FRED_2Y_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
+# Fallback list only. The report prefers live Direxion holdings.
+FALLBACK_HOLDINGS = [
+    ("MU", 8.55),
+    ("AMD", 8.10),
+    ("NVDA", 6.82),
+    ("INTC", 6.34),
+    ("AVGO", 6.08),
+    ("AMAT", 5.78),
+    ("KLAC", 5.65),
+    ("MRVL", 5.23),
+    ("LRCX", 4.90),
+    ("TSM", 4.27),
+]
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 SOXL-cloud-report/1.0",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 
 
-def _empty_2y_result(source: str) -> dict[str, Any]:
-    return {
-        "value": None,
-        "date": None,
-        "previous_value": None,
-        "previous_date": None,
-        "change_bp": None,
-        "source": source,
+@dataclass
+class Holding:
+    ticker: str
+    name: str
+    weight: float
+
+
+@dataclass
+class EarningsEvent:
+    ticker: str
+    name: str
+    date: str
+    timing: str
+    eps_est: float | None
+    revenue_est: float | None
+    note: str
+
+
+def http_get(url: str, **kwargs) -> requests.Response:
+    kwargs.setdefault("headers", HEADERS)
+    kwargs.setdefault("timeout", 25)
+    r = requests.get(url, **kwargs)
+    r.raise_for_status()
+    return r
+
+
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(UTC)
+
+
+def target_dates(now_utc: dt.datetime) -> tuple[dt.date, dt.date]:
+    """Today and next US trading day. Uses NYSE weekday/holiday approximation."""
+    ny = now_utc.astimezone(ET).date()
+    # US holiday calendar needed only for common fixed/known holidays.
+    # Sep 7 2026 is Labor Day; generic weekday logic is augmented below.
+    holidays = {
+        dt.date(2026, 1, 1), dt.date(2026, 1, 19), dt.date(2026, 2, 16),
+        dt.date(2026, 4, 3), dt.date(2026, 5, 25), dt.date(2026, 6, 19),
+        dt.date(2026, 7, 3), dt.date(2026, 9, 7), dt.date(2026, 11, 26),
+        dt.date(2026, 12, 25),
     }
+    d = ny + dt.timedelta(days=1)
+    while d.weekday() >= 5 or d in holidays:
+        d += dt.timedelta(days=1)
+    return ny, d
 
 
-def _build_2y_result(
-    latest_value: float,
-    latest_date: dt.date,
-    previous_value: float | None,
-    previous_date: dt.date | None,
-    source: str,
-) -> dict[str, Any]:
-    return {
-        "value": latest_value,
-        "date": latest_date,
-        "previous_value": previous_value,
-        "previous_date": previous_date,
-        "change_bp": (
-            (latest_value - previous_value) * 100.0
-            if previous_value is not None
-            else None
-        ),
-        "source": source,
-    }
-
-
-def _request_retry(
-    url: str,
-    *,
-    headers: dict[str, str] | None = None,
-    params: dict[str, Any] | None = None,
-    attempts: int = 3,
-    timeout: int = 25,
-) -> requests.Response:
-    """
-    Small retry wrapper for public-data endpoints.
-
-    Treasury/FRED occasionally return transient 5xx/429 responses or
-    connection resets. We retry those rather than immediately declaring
-    the 2Y series unavailable.
-    """
-    last_exc: Exception | None = None
-
-    for attempt in range(1, attempts + 1):
-        try:
-            h = dict(HEADERS)
-            if headers:
-                h.update(headers)
-
-            r = requests.get(
-                url,
-                headers=h,
-                params=params,
-                timeout=timeout,
-            )
-
-            if r.status_code in (429, 500, 502, 503, 504):
-                raise requests.HTTPError(
-                    f"temporary HTTP {r.status_code}",
-                    response=r,
-                )
-
-            r.raise_for_status()
-            return r
-
-        except Exception as exc:
-            last_exc = exc
-            if attempt < attempts:
-                time.sleep(1.5 * attempt)
-
-    raise RuntimeError(
-        f"request failed after {attempts} attempts: {last_exc}"
-    ) from last_exc
-
-
-def _xml_local_name(tag: str) -> str:
-    """Return an XML tag name without its namespace."""
-    return tag.rsplit("}", 1)[-1].strip().upper()
-
-
-def _xml_entry_fields(entry: ETXML.Element) -> dict[str, str]:
-    """
-    Flatten one Treasury XML <entry> into a case-insensitive local-name map.
-
-    Treasury's XML uses namespaces and nests values below content/properties.
-    We therefore avoid hard-coding namespace URIs.
-    """
-    fields: dict[str, str] = {}
-
-    for node in entry.iter():
-        if node is entry:
-            continue
-
-        text_value = (node.text or "").strip()
-        if not text_value:
-            continue
-
-        key = _xml_local_name(node.tag)
-        fields[key] = text_value
-
-    return fields
-
-
-def _parse_treasury_2y_xml(xml_text: str) -> pd.DataFrame:
-    """
-    Parse Treasury Daily Treasury Par Yield Curve XML.
-
-    The official feed documents the series as the Daily Treasury Par Yield
-    Curve and exposes the 2-Year constant-maturity yield. The parser is
-    intentionally tolerant of namespace/tag spelling changes.
-    """
+def fetch_agentnews_00z(target: dt.date) -> tuple[str | None, str]:
+    """Try the exact 00:00 UTC update. Never substitute another update time."""
+    url = f"{AGENTNEWS_BASE}/finance/updates/{target.isoformat()}-00/"
     try:
-        root = ETXML.fromstring(xml_text)
-    except ETXML.ParseError as exc:
-        raise RuntimeError(f"Treasury XML parse error: {exc}") from exc
-
-    rows: list[tuple[dt.date, float]] = []
-
-    for entry in root.iter():
-        if _xml_local_name(entry.tag) != "ENTRY":
-            continue
-
-        fields = _xml_entry_fields(entry)
-
-        date_raw = None
-        for key in ("NEW_DATE", "DATE", "TDR_DATE", "EFF_DATE"):
-            if fields.get(key):
-                date_raw = fields[key]
-                break
-
-        # Treasury has historically used BC_2YEAR for the 2Y par yield.
-        # Accept a few equivalent normalized spellings as protection against
-        # harmless feed naming changes.
-        value_raw = None
-        preferred_keys = (
-            "BC_2YEAR",
-            "BC_2YR",
-            "2YEAR",
-            "2YR",
-            "2_YEAR",
-            "2_YR",
-        )
-        for key in preferred_keys:
-            if fields.get(key):
-                value_raw = fields[key]
-                break
-
-        if value_raw is None:
-            for key, value in fields.items():
-                normalized = re.sub(r"[^A-Z0-9]", "", key)
-                if normalized in {"BC2YEAR", "BC2YR", "2YEAR", "2YR"}:
-                    value_raw = value
-                    break
-
-        if not date_raw or not value_raw:
-            continue
-
-        parsed_date = pd.to_datetime(date_raw, errors="coerce")
-        if pd.isna(parsed_date):
-            continue
-
-        # Treasury can represent unavailable observations as N/A.
-        if str(value_raw).strip().upper() in {"N/A", "NA", ".", ""}:
-            continue
-
-        numeric = pd.to_numeric(
-            str(value_raw).replace(",", "").strip(),
-            errors="coerce",
-        )
-        if pd.isna(numeric):
-            continue
-
-        rows.append((parsed_date.date(), float(numeric)))
-
-    if not rows:
-        raise RuntimeError(
-            "Treasury XML contained no usable Date/2-Year observations."
+        r = http_get(url, headers={**HEADERS, "Accept": "text/markdown,text/html"})
+        text = BeautifulSoup(r.text, "html.parser").get_text("\n", strip=True)
+        return url, text
+    except Exception:
+        return None, (
+            f"EXACT 00:00 UTC AgentNews update unavailable for {target.isoformat()}. "
+            "No other AgentNews update time was substituted."
         )
 
-    df = pd.DataFrame(rows, columns=["Date", "2 Yr"])
-    df = (
-        df.drop_duplicates(subset=["Date"])
-        .sort_values("Date")
-        .reset_index(drop=True)
-    )
 
-    return df
-
-
-def _treasury_xml_url(year: int | None = None, month: str | None = None) -> str:
-    if year is not None:
-        return (
-            f"{TREASURY_XML_BASE}"
-            f"?data=daily_treasury_yield_curve"
-            f"&field_tdr_date_value={year}"
-        )
-
-    if month is not None:
-        return (
-            f"{TREASURY_XML_BASE}"
-            f"?data=daily_treasury_yield_curve"
-            f"&field_tdr_date_value_month={month}"
-        )
-
-    raise ValueError("year or month must be supplied")
-
-
-def _fetch_treasury_xml_period(
-    *,
-    year: int | None = None,
-    month: str | None = None,
-) -> pd.DataFrame:
-    url = _treasury_xml_url(year=year, month=month)
-
-    r = _request_retry(
-        url,
-        headers={
-            "Accept": "application/xml,text/xml;q=0.9,*/*;q=0.8",
-        },
-    )
-
-    df = _parse_treasury_2y_xml(r.text)
-
-    print(
-        f"Treasury XML 2Y success: "
-        f"period={year if year is not None else month}, "
-        f"rows={len(df)}, http={r.status_code}"
-    )
-
-    return df
-
-
-def fetch_treasury_2y() -> dict[str, Any]:
-    """
-    Primary source: official U.S. Treasury XML feed.
-
-    Strategy:
-      1) Current year XML
-      2) Current month XML
-      3) Previous month XML
-      4) Previous year XML
-
-    This avoids the fragile pd.read_html() scraping used previously.
-    """
-    source = "U.S. Treasury Daily Par Yield Curve XML"
-
-    now = datetime.now(UTC)
-    current_year = now.year
-    current_month = now.strftime("%Y%m")
-
-    # The month fallbacks are particularly useful if Treasury's yearly feed
-    # is temporarily unavailable or its page is undergoing maintenance.
-    previous_month_date = (now.replace(day=1) - dt.timedelta(days=1))
-    previous_month = previous_month_date.strftime("%Y%m")
-
-    periods: list[tuple[str, int | None, str | None]] = [
-        ("current-year", current_year, None),
-        ("current-month", None, current_month),
-        ("previous-month", None, previous_month),
-        ("previous-year", current_year - 1, None),
-    ]
-
-    frames: list[pd.DataFrame] = []
-    errors: list[str] = []
-
-    for label, year, month in periods:
-        try:
-            df = _fetch_treasury_xml_period(year=year, month=month)
-            frames.append(df)
-
-            # Current year/month should normally contain the latest data.
-            # Once we have a non-empty recent period, still continue through
-            # the remaining fallbacks only if needed for previous observations.
-            if label == "current-year" and len(df) >= 2:
-                break
-            if label == "current-month" and len(df) >= 2:
-                break
-
-        except Exception as exc:
-            message = f"{label}: {type(exc).__name__}: {exc}"
-            errors.append(message)
-            print(f"Treasury XML 2Y failed — {message}", file=sys.stderr)
-
-    if not frames:
-        raise RuntimeError(
-            "All Treasury XML attempts failed: " + " | ".join(errors)
-        )
-
-    combined = (
-        pd.concat(frames, ignore_index=True)
-        .drop_duplicates(subset=["Date"])
-        .sort_values("Date")
-        .reset_index(drop=True)
-    )
-
-    if combined.empty:
-        raise RuntimeError("Treasury XML returned no usable 2Y observations.")
-
-    latest = combined.iloc[-1]
-    previous = combined.iloc[-2] if len(combined) >= 2 else None
-
-    latest_value = float(latest["2 Yr"])
-    latest_date = latest["Date"]
-    previous_value = (
-        float(previous["2 Yr"]) if previous is not None else None
-    )
-    previous_date = (
-        previous["Date"] if previous is not None else None
-    )
-
-    return _build_2y_result(
-        latest_value,
-        latest_date,
-        previous_value,
-        previous_date,
-        source,
-    )
-
-
-def fetch_fred_2y() -> dict[str, Any]:
-    """
-    Secondary official source: FRED DGS2.
-
-    DGS2 is the daily 2-Year constant-maturity Treasury yield.
-    No FRED API key is required for the public fredgraph CSV endpoint.
-    """
-    source = "FRED DGS2"
-
+def safe_history(ticker: str, period: str = "3mo") -> pd.DataFrame:
     try:
-        r = _request_retry(
-            FRED_2Y_URL,
-            headers={
-                "Accept": "text/csv,text/plain,*/*;q=0.8",
-            },
-        )
-
-        df = pd.read_csv(io.StringIO(r.text))
-
-        if "DATE" not in df.columns or "DGS2" not in df.columns:
-            raise RuntimeError(
-                f"FRED DGS2 columns not found. columns={list(df.columns)}"
-            )
-
-        df["DATE"] = pd.to_datetime(df["DATE"], errors="coerce")
-        df["DGS2"] = pd.to_numeric(df["DGS2"], errors="coerce")
-        df = (
-            df.dropna(subset=["DATE", "DGS2"])
-            .sort_values("DATE")
-            .reset_index(drop=True)
-        )
-
-        if df.empty:
-            raise RuntimeError("FRED DGS2 returned no valid observations.")
-
-        latest = df.iloc[-1]
-        previous = df.iloc[-2] if len(df) >= 2 else None
-
-        latest_value = float(latest["DGS2"])
-        latest_date = latest["DATE"].date()
-
-        previous_value = (
-            float(previous["DGS2"]) if previous is not None else None
-        )
-        previous_date = (
-            previous["DATE"].date() if previous is not None else None
-        )
-
-        print(
-            f"FRED DGS2 success: date={latest_date}, "
-            f"value={latest_value:.3f}, rows={len(df)}"
-        )
-
-        return _build_2y_result(
-            latest_value,
-            latest_date,
-            previous_value,
-            previous_date,
-            source,
-        )
-
-    except Exception as exc:
-        print(
-            f"FRED DGS2 fetch failed: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        return _empty_2y_result(source)
+        df = yf.download(ticker, period=period, auto_adjust=False, progress=False, threads=False)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        return df.dropna(how="all")
+    except Exception:
+        return pd.DataFrame()
 
 
-def fetch_2y_with_fallback() -> dict[str, Any]:
-    """
-    2-Year Treasury source priority:
-      1) U.S. Treasury official XML feed
-      2) FRED DGS2
-      3) N/A
-
-    The previous implementation scraped the Treasury HTML table with
-    pd.read_html(). That was replaced because the official Treasury XML
-    endpoint is intended for programmatic access and is substantially less
-    sensitive to HTML/page-layout changes.
-    """
+def last_close(ticker: str) -> float | None:
+    df = safe_history(ticker, "10d")
+    if df.empty or "Close" not in df:
+        return None
     try:
-        primary = fetch_treasury_2y()
-        if primary.get("value") is not None:
-            return primary
-    except Exception as exc:
-        print(
-            f"Primary Treasury XML 2Y source failed: "
-            f"{type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-
-    print(
-        "Falling back to FRED DGS2 for 2Y Treasury.",
-        file=sys.stderr,
-    )
-
-    fallback = fetch_fred_2y()
-    if fallback.get("value") is not None:
-        return fallback
-
-    print(
-        "Both official 2Y sources failed.",
-        file=sys.stderr,
-    )
-
-    return {
-        "value": None,
-        "date": None,
-        "previous_value": None,
-        "previous_date": None,
-        "change_bp": None,
-        "source": (
-            "U.S. Treasury XML / FRED DGS2 "
-            "(both unavailable)"
-        ),
-    }
+        return float(df["Close"].dropna().iloc[-1])
+    except Exception:
+        return None
 
 
-def fetch_macro() -> dict[str, Any]:
-    result: dict[str, Any] = {}
+def technical_snapshot() -> dict[str, Any]:
+    df = safe_history(SOXL, "1y")
+    if df.empty:
+        return {}
+    c = df["Close"].dropna()
+    if len(c) < 30:
+        return {}
+    out: dict[str, Any] = {"close": float(c.iloc[-1])}
+    for n in (5, 20, 60, 120, 200):
+        if len(c) >= n:
+            out[f"ma{n}"] = float(c.rolling(n).mean().iloc[-1])
+    ret1 = c.pct_change().iloc[-1] * 100
+    ret5 = c.pct_change(5).iloc[-1] * 100
+    ret20 = c.pct_change(20).iloc[-1] * 100
+    out.update({"ret1": float(ret1), "ret5": float(ret5), "ret20": float(ret20)})
+    return out
 
-    # Actual 2Y Treasury yield:
-    # U.S. Treasury official source first, FRED DGS2 as fallback.
-    two_y = fetch_2y_with_fallback()
-    result["2Y Treasury"] = two_y["value"]
-    result["2Y Treasury date"] = two_y["date"]
-    result["2Y Treasury previous"] = two_y["previous_value"]
-    result["2Y Treasury previous date"] = two_y["previous_date"]
-    result["2Y Treasury change_bp"] = two_y["change_bp"]
-    result["2Y Treasury source"] = two_y["source"]
 
-    # Other market variables remain on Yahoo Finance.
+def fetch_macro() -> dict[str, float | None]:
+    result = {}
     for name, ticker in MACRO_TICKERS.items():
         result[name] = last_close(ticker)
-
+    # Direct 2Y via Yahoo often isn't available. Use ^IRX as a transparent proxy.
+    result["2Y note"] = "Yahoo ^IRX is a short-rate proxy; verify direct 2Y before trading decisions."
     return result
 
 
@@ -687,246 +332,172 @@ def trend_word(value: float | None, positive: str, negative: str, neutral: str =
         return negative
     return neutral
 
-def _extract_consensus_previous(line: str) -> tuple[str | None, str | None]:
-    """Extract explicit Consensus/Previous values without inventing numbers."""
-    consensus = None
-    previous = None
-
-    patterns = [
-        (r"(?:Consensus|Estimate|Est\.?)\s*[:：]\s*([^|,;]+)", "consensus"),
-        (r"(?:Previous|Prior)\s*[:：]\s*([^|,;]+)", "previous"),
-        (r"(?:예상|컨센서스)\s*[:：]\s*([^|,;]+)", "consensus"),
-        (r"(?:이전|전월|전기)\s*[:：]\s*([^|,;]+)", "previous"),
-    ]
-
-    for pattern, kind in patterns:
-        m = re.search(pattern, line, flags=re.I)
-        if m:
-            value = m.group(1).strip()
-            if kind == "consensus":
-                consensus = value
-            else:
-                previous = value
-
-    return consensus, previous
-
-
-def _economic_event_lines(agent_text: str, target_date: dt.date) -> list[dict[str, str | None]]:
-    """
-    Extract economic-event-looking lines for a specific date from AgentNews.
-
-    The parser is intentionally conservative: if Consensus/Previous is not
-    explicitly present in the source, it reports N/A rather than fabricating it.
-    """
-    if not agent_text:
-        return []
-
-    date_tokens = {
-        target_date.strftime("%m/%d"),
-        target_date.strftime("%m-%d"),
-        target_date.isoformat(),
-        target_date.strftime("%b %d"),
-        target_date.strftime("%B %d"),
-    }
-
-    keywords = [
-        "CPI", "Core CPI", "PPI", "Core PPI", "PCE", "Core PCE",
-        "ISM", "PMI", "Retail Sales", "Initial Claims", "Nonfarm",
-        "Payroll", "Unemployment", "JOLTS", "ADP", "GDP",
-        "FOMC", "Fed", "consumer price", "producer price",
-        "employment", "jobless", "inflation",
-        "소비자물가", "생산자물가", "소매판매", "실업률", "고용",
-        "신규실업수당", "비농업", "경제지표",
-    ]
-
-    raw_lines = [re.sub(r"\s+", " ", x.strip()) for x in agent_text.replace("\r", "\n").splitlines()]
-    raw_lines = [x for x in raw_lines if x]
-
-    candidates: list[dict[str, str | None]] = []
-    current_date_match = False
-
-    for i, line in enumerate(raw_lines):
-        has_date = any(token.lower() in line.lower() for token in date_tokens)
-
-        if has_date:
-            current_date_match = True
-
-        if not current_date_match:
-            continue
-
-        low = line.lower()
-        if not any(k.lower() in low for k in keywords):
-            # Keep looking until another explicit date marker appears.
-            if re.search(r"\b\d{1,2}/\d{1,2}\b|\b20\d{2}-\d{2}-\d{2}\b", line):
-                current_date_match = any(token.lower() in line.lower() for token in date_tokens)
-            continue
-
-        consensus, previous = _extract_consensus_previous(line)
-
-        # Search a few following lines for explicit Consensus/Previous fields.
-        for nxt in raw_lines[i + 1:i + 5]:
-            if re.search(r"(Consensus|Estimate|Previous|Prior|예상|컨센서스|이전|전월|전기)\s*[:：]", nxt, re.I):
-                c2, p2 = _extract_consensus_previous(nxt)
-                consensus = consensus or c2
-                previous = previous or p2
-
-        candidates.append({
-            "event": line,
-            "consensus": consensus,
-            "previous": previous,
-        })
-
-        if len(candidates) >= 8:
-            break
-
-    # De-duplicate by event text.
-    out = []
-    seen = set()
-    for item in candidates:
-        key = item["event"] or ""
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(item)
-
-    return out
-
-
-def _economic_interpretation(event_name: str) -> list[str]:
-    """Return the requested lower/near/upper scenario interpretation."""
-    name = event_name.lower()
-
-    if "cpi" in name or "consumer price" in name or "소비자물가" in name:
-        return [
-            "↓ 예상보다 낮음 → 2Y ↓ → Nasdaq/SOX ↑ → SOXL 강세 가능성",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 높음 → 2Y ↑ → Nasdaq/SOX ↓ → SOXL 약세 가능성",
-        ]
-    if "pce" in name:
-        return [
-            "↓ 예상보다 낮음 → 2Y ↓ → Nasdaq/SOX ↑ → SOXL 강세 가능성",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 높음 → 2Y ↑ → Nasdaq/SOX ↓ → SOXL 약세 가능성",
-        ]
-    if "ppi" in name or "producer price" in name or "생산자물가" in name:
-        return [
-            "↓ 예상보다 낮음 → 2Y ↓ → Nasdaq/SOX ↑ → SOXL 강세 가능성",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 높음 → 2Y ↑ → Nasdaq/SOX ↓ → SOXL 약세 가능성",
-        ]
-    if any(x in name for x in ["payroll", "nonfarm", "employment", "고용", "비농업"]):
-        return [
-            "↓ 예상보다 약함 → 2Y ↓ 가능 → Nasdaq/SOX ↑ 가능 → SOXL 우호적",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 강함 → 2Y ↑ 가능 → Nasdaq/SOX ↓ 가능 → SOXL 부담",
-        ]
-    if any(x in name for x in ["unemployment", "jobless", "claims", "실업", "신규실업"]):
-        return [
-            "↑ 예상보다 높음 → 2Y ↓ 가능 → Nasdaq/SOX ↑ 가능 → SOXL 우호적",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↓ 예상보다 낮음 → 2Y ↑ 가능 → Nasdaq/SOX ↓ 가능 → SOXL 부담",
-        ]
-    if any(x in name for x in ["retail sales", "소매판매"]):
-        return [
-            "↓ 예상보다 약함 → 2Y ↓ 가능 → SOXL 단기 우호적이나 경기둔화 여부 확인",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 강함 → 경기에는 긍정적이나 2Y 상승 시 SOXL 부담",
-        ]
-    if any(x in name for x in ["ism", "pmi"]):
-        return [
-            "↓ 예상보다 약함 → 2Y ↓ 가능하나 경기둔화 우려가 커지면 SOXL 부담",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 강함 → 경기에는 긍정적이나 2Y 상승 시 SOXL 부담",
-        ]
-
-    return [
-        "↓ 예상보다 완화적 → 2Y ↓ 가능 → Nasdaq/SOX ↑ 가능 → SOXL 우호적",
-        "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-        "↑ 예상보다 긴축적 → 2Y ↑ 가능 → Nasdaq/SOX ↓ 가능 → SOXL 부담",
-    ]
-
-
 def build_economic_indicator_section(
     agent_text: str | None,
     today: dt.date,
     next_trade: dt.date,
-    macro: dict[str, Any],
 ) -> list[str]:
     """
-    Telegram 경제지표 섹션의 고정 구조:
+    AgentNews 00:00 UTC update에서 당일/다음 거래일 경제지표 관련 내용을 추출하고,
+    주요 지표별 결과 구간에 따른 SOXL 영향 해석을 추가한다.
 
-    경제지표 일정
-      → Consensus / Previous
-      → 목표치별 해석
-      → 실제 2Y Treasury 데이터
+    주의:
+    - AgentNews에 명시된 예상치/이전치가 있는 경우 이를 표시한다.
+    - 정확한 consensus가 없는 경우 임의로 숫자를 만들지 않는다.
     """
-    lines: list[str] = []
+
+    lines = []
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("⑪ 오늘·다음 거래일 경제지표")
+    lines.append("⑪ 당일·다음 거래일 경제지표 시나리오")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
+
+    if not agent_text:
+        lines.append("• 경제지표 원문을 가져오지 못했습니다.")
+        return lines
+
+    text = agent_text.replace("\r", "\n")
+
+    # 경제지표 관련 키워드
+    keywords = [
+        "CPI",
+        "Core CPI",
+        "PPI",
+        "Core PPI",
+        "PCE",
+        "Core PCE",
+        "ISM",
+        "PMI",
+        "Retail Sales",
+        "소매판매",
+        "비농업",
+        "고용",
+        "실업률",
+        "신규실업수당",
+        "Initial Claims",
+        "Nonfarm",
+        "Payroll",
+        "Unemployment",
+        "JOLTS",
+        "ADP",
+        "GDP",
+        "Fed",
+        "FOMC",
+        "금리",
+        "물가",
+        "인플레이션",
+        "소비자물가",
+        "생산자물가",
+    ]
+
+    relevant_lines = []
+
+    for raw in text.splitlines():
+        line = raw.strip()
+
+        if not line:
+            continue
+
+        low = line.lower()
+
+        if any(k.lower() in low for k in keywords):
+            relevant_lines.append(line)
+
+    # 중복 제거
+    unique_lines = []
+    seen = set()
+
+    for line in relevant_lines:
+        key = re.sub(r"\s+", " ", line)
+
+        if key not in seen:
+            seen.add(key)
+            unique_lines.append(line)
+
+    # 너무 긴 원문을 그대로 보내지 않도록 제한
+    unique_lines = unique_lines[:20]
+
+    if not unique_lines:
+        lines.append("• AgentNews에서 주요 경제지표 관련 내용을 찾지 못했습니다.")
+        return lines
+
+    lines.append("📅 오늘 / 다음 거래일 발표 여부")
+    lines.append(f"• 오늘: {today.isoformat()}")
+    lines.append(f"• 다음 미국 거래일: {next_trade.isoformat()}")
     lines.append("")
-    lines.append("[오늘]")
-    lines.append(today.strftime("%m/%d"))
 
-    # The report intentionally calls out the known 2026 Labor Day closure.
-    if today == dt.date(2026, 9, 7):
-        lines.append("• 미국 노동절 → 미국 주식시장 휴장")
-    else:
-        lines.append("• 미국 주식시장: 거래일 여부 확인 필요")
+    for line in unique_lines:
+        lines.append(f"• {line}")
 
     lines.append("")
-    lines.append("[다음 거래일]")
-    lines.append(next_trade.strftime("%m/%d"))
+    lines.append("📌 지표별 SOXL 해석 기준")
 
-    next_events = _economic_event_lines(agent_text or "", next_trade)
-    if not next_events:
-        lines.append("• 주요 경제지표: 확인 가능한 AgentNews 일정 없음")
-    else:
-        for item in next_events:
-            lines.append(f"• 주요 경제지표: {item['event']}")
-            lines.append(f"• Consensus: {item['consensus'] or 'N/A'}")
-            lines.append(f"• Previous: {item['previous'] or 'N/A'}")
-
-            lines.append("")
-            lines.append("[목표치별 SOXL 해석]")
-            for interpretation in _economic_interpretation(item["event"] or ""):
-                lines.append(interpretation)
-
+    # ---------------------------------------------------------
+    # CPI
+    # ---------------------------------------------------------
     lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("실제 2Y 금리 데이터")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("▶ CPI / Core CPI")
+    lines.append("• 물가 예상보다 낮음 → 금리 하락 기대 ↑ → Nasdaq·반도체 우호적 → SOXL 상방")
+    lines.append("• 예상 부근 → 기존 금리 경로 유지 → SOXL 영향 제한적")
+    lines.append("• 예상보다 높음 → 금리 상승 압력 ↑ → 성장주 할인율 상승 → SOXL 하방")
+    lines.append("• 특히 Core CPI의 MoM이 예상보다 높으면 단순 Headline CPI보다 경계")
 
-    y2 = macro.get("2Y Treasury")
-    y2_date = macro.get("2Y Treasury date")
-    y2_prev = macro.get("2Y Treasury previous")
-    y2_prev_date = macro.get("2Y Treasury previous date")
-    y2_bp = macro.get("2Y Treasury change_bp")
-    y2_source = macro.get("2Y Treasury source") or "N/A"
+    # ---------------------------------------------------------
+    # PPI
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ PPI / Core PPI")
+    lines.append("• 예상보다 낮음 → 생산단계 물가 압력 완화 → 금리 부담 ↓ → SOXL 우호적")
+    lines.append("• 예상 부근 → 영향 중립")
+    lines.append("• 예상보다 높음 → CPI/PCE 경로에 대한 우려 ↑ → 금리 상승 → SOXL 부담")
 
-    if y2 is None:
-        lines.append("• 2Y Treasury: 데이터 수집 실패")
-        lines.append(f"• Source: {y2_source}")
-    else:
-        date_text = y2_date.isoformat() if isinstance(y2_date, dt.date) else "N/A"
-        prev_date_text = (
-            y2_prev_date.isoformat()
-            if isinstance(y2_prev_date, dt.date)
-            else "N/A"
-        )
-        change_text = f"{y2_bp:+.1f}bp" if isinstance(y2_bp, (int, float)) else "N/A"
+    # ---------------------------------------------------------
+    # PCE
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ PCE / Core PCE")
+    lines.append("• 예상보다 낮음 → Fed 물가 목표 접근 기대 ↑ → SOXL 우호적")
+    lines.append("• 예상 부근 → 금리·Nasdaq 반응이 핵심")
+    lines.append("• 예상보다 높음 → Fed 인하 기대 후퇴 → 금리 상승 → SOXL 부담")
 
-        lines.append(f"• 미국 2년물: {y2:.2f}%")
-        lines.append(f"• 관측일: {date_text}")
-        lines.append(
-            f"• 직전 관측치: {y2_prev:.2f}% ({prev_date_text})"
-            if isinstance(y2_prev, (int, float))
-            else "• 직전 관측치: N/A"
-        )
-        lines.append(f"• 일간 변화: {change_text}")
-        lines.append(f"• Source: {y2_source} — 실제 2년 만기 국채수익률")
-        lines.append("• 해석: 2Y 하락은 일반적으로 성장주/SOXL에 우호적, 상승은 부담")
+    # ---------------------------------------------------------
+    # 고용
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ 고용 / Nonfarm Payrolls / 실업률")
+    lines.append("• 고용 둔화 + 실업률 상승이 완만하게 나타남 → 금리 하락 기대 → SOXL 우호적")
+    lines.append("• 고용 과열 + 임금/실업률 강세 → Fed 매파적 경계 → SOXL 부담")
+    lines.append("• 고용 급격한 악화 → 처음에는 금리 하락으로 호재일 수 있으나 경기침체 우려가 커지면 SOXL 악재")
+
+    # ---------------------------------------------------------
+    # Retail Sales
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ Retail Sales")
+    lines.append("• 예상보다 강함 → 경기에는 긍정적이나 금리 상승 압력이 커질 수 있음")
+    lines.append("• 예상보다 약함 → 금리에는 우호적일 수 있으나 경기둔화 우려가 커지면 반도체에는 부정적")
+    lines.append("• 따라서 Retail Sales는 '강할수록 무조건 SOXL 호재'가 아님")
+
+    # ---------------------------------------------------------
+    # ISM / PMI
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ ISM / PMI")
+    lines.append("• 제조업 회복 + 물가 하락 → 반도체에 가장 이상적인 조합")
+    lines.append("• 제조업 회복 + 가격지수 상승 → 경기에는 좋지만 금리 부담")
+    lines.append("• 제조업 급락 → 경기침체 우려로 SOXL 부담")
+
+    # ---------------------------------------------------------
+    # 핵심 판단 방법
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("🎯 SOXL 핵심 판정 순서")
+    lines.append("1. 경제지표가 예상보다 좋은가/나쁜가")
+    lines.append("2. 그 결과 2Y·10Y 금리가 어느 방향으로 움직이는가")
+    lines.append("3. Nasdaq/SOX가 금리 변화를 어떻게 해석하는가")
+    lines.append("4. SOXL이 주요 이동평균 위/아래에서 어떻게 반응하는가")
+    lines.append("")
+    lines.append("→ 경제지표 자체보다 '지표 → 금리 → Nasdaq/SOX → SOXL'의 연결고리를 우선합니다.")
 
     return lines
 
@@ -970,7 +541,7 @@ def scenario_analysis(soxl, macro, earnings):
 
     vix = val("VIX")
     dxy = val("DXY")
-    oil = val("Oil")
+    oil = val("WTI")
     y2 = val("2Y Treasury")
     y10 = val("10Y Treasury")
     nasdaq = val("Nasdaq 100")
@@ -1256,20 +827,6 @@ def scenario_analysis(soxl, macro, earnings):
 
 
 
-
-def target_dates(now_utc: datetime) -> tuple[dt.date, dt.date]:
-    """Return current and next U.S. trading dates (weekend-aware)."""
-    now_et = now_utc.astimezone(ET)
-    today = now_et.date()
-    if today.weekday() == 5:
-        today += dt.timedelta(days=2)
-    elif today.weekday() == 6:
-        today += dt.timedelta(days=1)
-    next_trade = today + dt.timedelta(days=1)
-    while next_trade.weekday() >= 5:
-        next_trade += dt.timedelta(days=1)
-    return today, next_trade
-
 def build_report(
     soxl,
     macro,
@@ -1299,7 +856,7 @@ def build_report(
         f"• 이동평균 괴리: 20일선 {pct(soxl.get('ma20_dist'))} | "
         f"60일선 {pct(soxl.get('ma60_dist'))} | 200일선 {pct(soxl.get('ma200_dist'))}"
     )
-    for key in ["2Y Treasury", "10Y Treasury", "VIX", "DXY", "Oil"]:
+    for key in ["2Y Treasury", "10Y Treasury", "VIX", "DXY", "WTI"]:
         if key in macro:
             lines.append(f"• {key}: {num(macro.get(key))}")
 
@@ -1404,9 +961,10 @@ def build_report(
             agent_text,
             today,
             next_trade,
-            macro,
         )
         lines.extend(economic_lines)
+
+    return "\n".join(lines)
 
     return "\n".join(lines)
 
@@ -1414,14 +972,45 @@ def build_report(
 def send_telegram(text: str) -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
     if not token or not chat_id:
-        raise RuntimeError("Telegram secrets are missing.")
+        raise RuntimeError(
+            "Telegram secrets are missing: "
+            "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
+        )
+
     url = TELEGRAM_URL.format(token=token)
-    # Telegram max message length ~4096; split safely.
-    chunks = [text[i:i+3900] for i in range(0, len(text), 3900)]
-    for chunk in chunks:
-        r = requests.post(url, json={"chat_id": chat_id, "text": chunk}, timeout=25)
+
+    # Telegram max message length is about 4096 characters.
+    chunks = [text[i:i + 3900] for i in range(0, len(text), 3900)]
+
+    for index, chunk in enumerate(chunks, 1):
+        r = requests.post(
+            url,
+            json={
+                "chat_id": chat_id,
+                "text": chunk,
+            },
+            timeout=25,
+        )
+
+        print(f"Telegram HTTP {r.status_code}: {r.text[:1000]}")
         r.raise_for_status()
+
+        try:
+            result = r.json()
+        except ValueError as e:
+            raise RuntimeError(
+                f"Telegram returned non-JSON response: {r.text[:1000]}"
+            ) from e
+
+        if not result.get("ok"):
+            raise RuntimeError(f"Telegram API error: {result}")
+
+        print(
+            f"Telegram chunk {index}/{len(chunks)} accepted "
+            f"(message_id={result.get('result', {}).get('message_id')})."
+        )
 
 
 def refresh_kakao_access_token() -> str:
@@ -1440,7 +1029,8 @@ def refresh_kakao_access_token() -> str:
 
 def send_kakao(text: str) -> None:
     access = refresh_kakao_access_token()
-    compact = text[:1850]  # Leave room for template/title and Kakao constraints.
+
+    compact = text[:1850]
     template = {
         "object_type": "text",
         "text": compact,
@@ -1449,13 +1039,38 @@ def send_kakao(text: str) -> None:
             "mobile_web_url": "https://agentnews.md/finance",
         },
     }
+
     r = requests.post(
         KAKAO_SEND_URL,
-        headers={"Authorization": f"Bearer {access}"},
-        data={"template_object": json.dumps(template, ensure_ascii=False)},
+        headers={
+            "Authorization": f"Bearer {access}",
+        },
+        data={
+            "template_object": json.dumps(
+                template,
+                ensure_ascii=False,
+            ),
+        },
         timeout=25,
     )
+
+    print(f"Kakao HTTP {r.status_code}: {r.text[:1000]}")
     r.raise_for_status()
+
+    try:
+        result = r.json()
+    except ValueError as e:
+        raise RuntimeError(
+            f"Kakao returned non-JSON response: {r.text[:1000]}"
+        ) from e
+
+    print(f"Kakao API result: {result}")
+
+    # Kakao memo send API returns {"result_code": 0} on success.
+    if result.get("result_code") != 0:
+        raise RuntimeError(f"Kakao API error: {result}")
+
+    print("Kakao API accepted the message (result_code=0).")
 
 
 def build_kakao_report(report: str) -> str:
@@ -1480,20 +1095,14 @@ def build_kakao_report(report: str) -> str:
     return "\n".join(selected).strip()
 
 
-def utc_now() -> datetime:
-    """Return the current UTC datetime as a timezone-aware datetime."""
-    return datetime.now(timezone.utc)
-
-
 def main() -> int:
-    print("SOXL daily report engine starting...")
-    print("2Y source priority: U.S. Treasury XML -> FRED DGS2")
     now_utc = utc_now()
     today, next_trade = target_dates(now_utc)
 
-    print(f"Target report date (KST): {today.isoformat()}")
+    print(f"Target date: {today.isoformat()}")
     print(f"Next US trading day: {next_trade.isoformat()}")
 
+    # Fetch every input used by the adaptive report engine.
     agent_url, agent_text = fetch_agentnews_00z(today)
     soxl = technical_snapshot()
     macro = fetch_macro()
@@ -1501,20 +1110,37 @@ def main() -> int:
     if not soxl:
         raise RuntimeError("SOXL technical data could not be loaded.")
 
-    soxl["ma20_dist"] = relative_position(soxl.get("close"), soxl.get("ma20"))
-    soxl["ma60_dist"] = relative_position(soxl.get("close"), soxl.get("ma60"))
-    soxl["ma200_dist"] = relative_position(soxl.get("close"), soxl.get("ma200"))
+    # Convert SOXL technical snapshot into the names used by the report engine.
+    soxl["ma20_dist"] = relative_position(
+        soxl.get("close"),
+        soxl.get("ma20")
+    )
+    soxl["ma60_dist"] = relative_position(
+        soxl.get("close"),
+        soxl.get("ma60")
+    )
+    soxl["ma200_dist"] = relative_position(
+        soxl.get("close"),
+        soxl.get("ma200")
+    )
+
     soxl["ret_1d"] = soxl.get("ret1")
     soxl["ret_5d"] = soxl.get("ret5")
     soxl["ret_20d"] = soxl.get("ret20")
 
+    # Daily relative-strength inputs for SOX versus Nasdaq.
     macro["SOX_1d"] = safe_ret(MACRO_TICKERS["SOX"], 1)
     macro["Nasdaq 100_1d"] = safe_ret(MACRO_TICKERS["Nasdaq"], 1)
     macro["Nasdaq 100"] = macro.get("Nasdaq")
 
     holdings = parse_holdings_from_direxion()
-    earnings = earnings_scan(holdings, today, next_trade)
+    earnings = earnings_scan(
+        holdings,
+        today,
+        next_trade
+    )
 
+    # Build final report.
     report = build_report(
         soxl,
         macro,
@@ -1525,11 +1151,16 @@ def main() -> int:
         next_trade=next_trade,
     )
 
-    Path("latest_soxl_report.txt").write_text(report, encoding="utf-8")
+    # Save report.
+    Path("latest_soxl_report.txt").write_text(
+        report,
+        encoding="utf-8"
+    )
     print("Report saved: latest_soxl_report.txt")
 
     errors = []
 
+    # Telegram
     try:
         print("Sending Telegram...")
         send_telegram(report)
@@ -1537,11 +1168,14 @@ def main() -> int:
     except Exception as e:
         errors.append(f"Telegram: {type(e).__name__}: {e}")
 
+    # KakaoTalk
     try:
         print("Building Kakao report...")
         kakao_report = build_kakao_report(report)
+
         if not kakao_report:
             raise RuntimeError("Kakao report is empty.")
+
         print(f"Kakao report length: {len(kakao_report)} characters")
         print("Sending KakaoTalk...")
         send_kakao(kakao_report)
@@ -1556,6 +1190,7 @@ def main() -> int:
     print("All notifications sent successfully.")
     print(report)
     return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
