@@ -24,13 +24,13 @@ import math
 import os
 import re
 import sys
+import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-import pandas as pd
 import requests
 import yfinance as yf
 from bs4 import BeautifulSoup
@@ -68,11 +68,12 @@ TREASURY_RATES_URL = (
     "interest-rates/TextView"
 )
 FRED_2Y_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
-FRED_DGS2_CSV = (
-    "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
-)
 
-TREASURY_XML_URL = (
+# Raw XML data feed (NOT "pages/xmlview", which is the browser-friendly
+# HTML-wrapped view). Per home.treasury.gov's own developer docs this
+# endpoint REQUIRES both a `data` and a `field_tdr_date_value` query
+# parameter -- hitting the bare endpoint 404s, which was the original bug.
+TREASURY_XML_BASE = (
     "https://home.treasury.gov/resource-center/"
     "data-chart-center/interest-rates/pages/xml"
 )
@@ -250,110 +251,73 @@ def _build_2y_result(
     }
 
 
-def fetch_treasury_2y():
+def fetch_treasury_2y() -> dict[str, Any]:
     """
-    Priority
-    1. U.S. Treasury XML
-    2. FRED DGS2
-    3. Yahoo Finance (^TWO)
+    U.S. Treasury official Daily Treasury Par Yield Curve, via the raw XML
+    feed. Tries the current year first, then last year, so a query made in
+    the first days of January (before the new year's feed has any rows)
+    still falls back to the prior year's most recent observation.
+
+    NOTE: there used to be a third "Yahoo Finance ^TWO" tier here. ^TWO is
+    not a real Yahoo ticker (Yahoo has no 2-year constant-maturity Treasury
+    yield series -- only ^IRX/^FVX/^TNX/^TYX for 13wk/5Y/10Y/30Y), so that
+    branch always failed and just added noisy "possibly delisted" log spam.
+    It was removed; fetch_2y_with_fallback() below still has a real second
+    source (FRED DGS2).
     """
+    source = "Treasury XML"
+    this_year = datetime.now(UTC).year
 
-    # ----------------------------------------------------
-    # 1) Treasury XML
-    # ----------------------------------------------------
-    try:
-        r = http_get(TREASURY_XML_URL, timeout=20)
-        r.raise_for_status()
+    for year in (this_year, this_year - 1):
+        url = f"{TREASURY_XML_BASE}?data=daily_treasury_yield_curve&field_tdr_date_value={year}"
+        try:
+            r = http_get(url, timeout=20)
 
-        root = ET.fromstring(r.content)
+            root = ElementTree.fromstring(r.content)
 
-        latest = None
+            observations: list[tuple[dt.date, float]] = []
 
-        for entry in root.findall(".//{http://www.w3.org/2005/Atom}entry"):
-            props = entry.find(".//{http://schemas.microsoft.com/ado/2007/08/dataservices/metadata}properties")
-            if props is None:
+            for entry in root.findall(".//{http://www.w3.org/2005/Atom}entry"):
+                props = entry.find(
+                    ".//{http://schemas.microsoft.com/ado/2007/08/dataservices/metadata}properties"
+                )
+                if props is None:
+                    continue
+
+                date_el = props.find(
+                    "{http://schemas.microsoft.com/ado/2007/08/dataservices}NEW_DATE"
+                )
+                y2_el = props.find(
+                    "{http://schemas.microsoft.com/ado/2007/08/dataservices}BC_2YEAR"
+                )
+
+                if date_el is None or y2_el is None:
+                    continue
+                if not date_el.text or not y2_el.text:
+                    continue
+
+                observations.append(
+                    (pd.to_datetime(date_el.text).date(), float(y2_el.text))
+                )
+
+            if not observations:
                 continue
 
-            date = props.find("{http://schemas.microsoft.com/ado/2007/08/dataservices}NEW_DATE")
-            y2 = props.find("{http://schemas.microsoft.com/ado/2007/08/dataservices}BC_2YEAR")
-
-            if date is None or y2 is None:
-                continue
-
-            if not y2.text:
-                continue
-
-            latest = (
-                pd.to_datetime(date.text).date(),
-                float(y2.text)
+            observations.sort(key=lambda pair: pair[0])
+            latest_date, latest_value = observations[-1]
+            previous_date, previous_value = (
+                observations[-2] if len(observations) >= 2 else (None, None)
             )
 
-        if latest:
-            print("2Y source: Treasury XML")
-            return {
-    "date": latest_date,
-    "value": latest_value,
-    "source": "Treasury XML",
-}
+            print(f"2Y source: {source} ({year})")
+            return _build_2y_result(
+                latest_value, latest_date, previous_value, previous_date, source
+            )
 
-    except Exception as e:
-        print("Treasury XML failed:", e)
+        except Exception as e:
+            print(f"Treasury XML failed ({year}):", e)
 
-    # ----------------------------------------------------
-    # 2) FRED
-    # ----------------------------------------------------
-    try:
-        r = http_get(FRED_DGS2_CSV, timeout=20)
-        r.raise_for_status()
-
-        df = pd.read_csv(io.StringIO(r.text))
-
-        df = df[df["DGS2"] != "."]
-
-        if not df.empty:
-            last = df.iloc[-1]
-
-            print("2Y source: FRED")
-
-            return {
-    "date": date,
-    "value": value,
-    "source": "FRED",
-}
-
-    except Exception as e:
-        print("FRED failed:", e)
-
-    # ----------------------------------------------------
-    # 3) Yahoo
-    # ----------------------------------------------------
-    try:
-        y = yf.Ticker("^TWO")
-
-        hist = y.history(period="10d")
-
-        if not hist.empty:
-            value = float(hist["Close"].iloc[-1])
-            date = hist.index[-1].date()
-
-            print("2Y source: Yahoo")
-
-            return {
-    "date": date,
-    "value": value,
-    "source": "Yahoo",
-}
-
-    except Exception as e:
-        print("Yahoo failed:", e)
-
-    print("2Y yield unavailable.")
-
-    return {
-    "date": None,
-    "value": None,
-    "source": None,
-}
+    return _empty_2y_result(source)
 
 
 def fetch_fred_2y() -> dict[str, Any]:
@@ -436,25 +400,11 @@ def fetch_2y_with_fallback() -> dict[str, Any]:
     if fallback and fallback.get("value") is not None:
         return fallback
 
-    return {
-        "date": None,
-        "value": None,
-        "source": None,
-    }
-
     print("Both official 2Y sources failed.", file=sys.stderr)
 
-    return {
-        "value": None,
-        "date": None,
-        "previous_value": None,
-        "previous_date": None,
-        "change_bp": None,
-        "source": (
-            "U.S. Treasury Daily Par Yield Curve / FRED DGS2 "
-            "(both unavailable)"
-        ),
-    }
+    return _empty_2y_result(
+        "U.S. Treasury Daily Par Yield Curve / FRED DGS2 (both unavailable)"
+    )
 
 
 def fetch_macro() -> dict[str, Any]:
@@ -462,13 +412,13 @@ def fetch_macro() -> dict[str, Any]:
 
     # Actual 2Y Treasury yield:
     # U.S. Treasury official source first, FRED DGS2 as fallback.
-    two_y = fetch_2y_with_fallback()
-    result["2Y Treasury"] = two_y["value"]
-    result["2Y Treasury date"] = two_y["date"]
-    result["2Y Treasury previous"] = two_y["previous_value"]
-    result["2Y Treasury previous date"] = two_y["previous_date"]
-    result["2Y Treasury change_bp"] = two_y["change_bp"]
-    result["2Y Treasury source"] = two_y["source"]
+    two_y = fetch_2y_with_fallback() or {}
+    result["2Y Treasury"] = two_y.get("value")
+    result["2Y Treasury date"] = two_y.get("date")
+    result["2Y Treasury previous"] = two_y.get("previous_value")
+    result["2Y Treasury previous date"] = two_y.get("previous_date")
+    result["2Y Treasury change_bp"] = two_y.get("change_bp")
+    result["2Y Treasury source"] = two_y.get("source")
 
     # Other market variables remain on Yahoo Finance.
     for name, ticker in MACRO_TICKERS.items():
