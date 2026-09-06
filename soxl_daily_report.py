@@ -332,288 +332,462 @@ def trend_word(value: float | None, positive: str, negative: str, neutral: str =
     return neutral
 
 
-def scenario_analysis(tech: dict[str, Any], macro: dict[str, float | None], earnings: list[EarningsEvent]) -> dict[str, Any]:
-    """Adaptive daily interpretation.
 
-    Every narrative item is generated from the day's observed price, moving-average
-    distances, recent returns, macro levels and short-term changes. No scenario
-    sentence is permanently hard-coded as the final trigger; the trigger text is
-    rebuilt around the current state and the nearest meaningful thresholds.
+def scenario_analysis(soxl, macro, earnings):
     """
-    c = tech.get("close")
-    ma20, ma60, ma200 = tech.get("ma20"), tech.get("ma60"), tech.get("ma200")
-    ret1, ret5, ret20 = tech.get("ret1"), tech.get("ret5"), tech.get("ret20")
-    vix, oil, dxy = macro.get("VIX"), macro.get("Oil"), macro.get("DXY")
-    sox, nasdaq = macro.get("SOX"), macro.get("Nasdaq")
-    t10, t2 = macro.get("10Y Treasury"), macro.get("2Y Treasury")
+    Adaptive daily scenario engine.
 
-    # Recent changes are deliberately calculated every run so wording adapts to the day.
-    vix5, oil5, dxy5, sox5, nasdaq5 = (safe_ret(x, 5) for x in ("^VIX", "CL=F", "DX-Y.NYB", "^SOX", "^IXIC"))
-    soxl5 = ret5
-    soxl20 = ret20
-    rs5 = (sox5 - nasdaq5) if sox5 is not None and nasdaq5 is not None else None
+    It does not use fixed trigger sentences.  Instead it:
+    1) measures the current market state,
+    2) determines the direction and importance of each variable,
+    3) builds bull/base/bear scenarios from today's dominant factors,
+    4) derives scenario invalidation/transition conditions from the
+       current level and distance of each variable.
+    """
+    def val(name):
+        x = macro.get(name)
+        return float(x) if isinstance(x, (int, float)) else None
 
-    pos20 = relative_position(c, ma20)
-    pos60 = relative_position(c, ma60)
-    pos200 = relative_position(c, ma200)
+    def fmt_pct(x):
+        return "데이터 없음" if x is None else f"{x:+.2f}%"
 
+    def fmt_num(x, digits=2):
+        return "데이터 없음" if x is None else f"{x:.{digits}f}"
+
+    close = soxl.get("close")
+    r1 = soxl.get("ret_1d")
+    r5 = soxl.get("ret_5d")
+    r20 = soxl.get("ret_20d")
+    ma20 = soxl.get("ma20")
+    ma60 = soxl.get("ma60")
+    ma200 = soxl.get("ma200")
+
+    def dist(price, ma):
+        if price is None or ma in (None, 0):
+            return None
+        return (price / ma - 1.0) * 100
+
+    d20 = dist(close, ma20)
+    d60 = dist(close, ma60)
+    d200 = dist(close, ma200)
+
+    vix = val("VIX")
+    dxy = val("DXY")
+    oil = val("WTI")
+    y2 = val("2Y Treasury")
+    y10 = val("10Y Treasury")
+    nasdaq = val("Nasdaq 100")
+    sox = val("SOX")
+
+    # SOX/Nasdaq relative-strength proxy from available daily returns.
+    # If the source does not provide returns, keep this factor neutral.
+    sox_r1 = macro.get("SOX_1d")
+    ndx_r1 = macro.get("Nasdaq 100_1d")
+    rs_1d = None
+    if isinstance(sox_r1, (int, float)) and isinstance(ndx_r1, (int, float)):
+        rs_1d = sox_r1 - ndx_r1
+
+    factors = []
     score = 0.0
-    bull: list[str] = []
-    bear: list[str] = []
-    watch: list[str] = []
 
-    # Trend: stronger weight for the long-term position, but use the actual distance.
-    for label, pos, weight in (("20일선", pos20, 1.0), ("60일선", pos60, 1.2), ("200일선", pos200, 1.5)):
-        if pos is None:
-            continue
-        if pos > 2:
-            score += weight
-            bull.append(f"SOXL이 {label}보다 {pos:.1f}% 위에 있어 추세 지지가 확인됨")
-        elif pos < -2:
-            score -= weight
-            bear.append(f"SOXL이 {label}보다 {abs(pos):.1f}% 아래에 있어 추세 부담이 남아 있음")
+    def add_factor(name, direction, importance, detail, evidence):
+        factors.append({
+            "name": name,
+            "direction": direction,   # positive / negative / neutral
+            "importance": importance, # 1~5
+            "detail": detail,
+            "evidence": evidence,
+        })
+
+    # --- Trend / price structure ---
+    trend_points = 0
+    if d20 is not None:
+        trend_points += 1 if d20 > 0 else -1
+    if d60 is not None:
+        trend_points += 1 if d60 > 0 else -1
+    if d200 is not None:
+        trend_points += 1 if d200 > 0 else -1
+
+    if trend_points >= 2:
+        score += 3
+        add_factor(
+            "SOXL 추세",
+            "positive", 5,
+            "단기·중기 이동평균 위에서 거래되는 구조",
+            f"20일선 {fmt_pct(d20)}, 60일선 {fmt_pct(d60)}, 200일선 {fmt_pct(d200)}"
+        )
+    elif trend_points <= -2:
+        score -= 3
+        add_factor(
+            "SOXL 추세",
+            "negative", 5,
+            "주요 이동평균 아래에서 거래되는 구조",
+            f"20일선 {fmt_pct(d20)}, 60일선 {fmt_pct(d60)}, 200일선 {fmt_pct(d200)}"
+        )
+    else:
+        add_factor(
+            "SOXL 추세",
+            "neutral", 4,
+            "이동평균 배열이 엇갈려 방향성이 완전히 정리되지 않음",
+            f"20일선 {fmt_pct(d20)}, 60일선 {fmt_pct(d60)}, 200일선 {fmt_pct(d200)}"
+        )
+
+    # --- Momentum ---
+    if r5 is not None:
+        if r5 >= 4:
+            score += 2
+            add_factor("모멘텀", "positive", 4, "최근 5거래일 상승 탄력이 강함", f"5일 {fmt_pct(r5)}")
+        elif r5 <= -4:
+            score -= 2
+            add_factor("모멘텀", "negative", 4, "최근 5거래일 하락 압력이 강함", f"5일 {fmt_pct(r5)}")
         else:
-            watch.append(f"SOXL과 {label}의 괴리가 {pos:+.1f}%로 좁아 방향 결정 구간")
+            add_factor("모멘텀", "neutral", 3, "최근 단기 수익률이 급격한 추세를 보이지 않음", f"5일 {fmt_pct(r5)}")
 
-    # Momentum adapts to the current move instead of using one fixed sentence.
-    if ret1 is not None:
-        if ret1 >= 3:
-            score += 0.7; bull.append(f"최근 1일 {ret1:+.1f}% 상승으로 단기 모멘텀이 강함")
-        elif ret1 <= -3:
-            score -= 0.7; bear.append(f"최근 1일 {ret1:+.1f}% 하락으로 단기 변동성이 확대됨")
-        else:
-            watch.append(f"최근 1일 변동률 {ret1:+.1f}%로 단기 방향성이 아직 제한적")
-    if ret5 is not None:
-        if ret5 >= 5: bull.append(f"5일 수익률 {ret5:+.1f}%로 단기 추세가 우호적")
-        elif ret5 <= -5: bear.append(f"5일 수익률 {ret5:+.1f}%로 단기 압력이 누적됨")
-        else: watch.append(f"5일 수익률 {ret5:+.1f}%로 단기 추세가 중립권")
-
-    # Risk regime: compare current level and 5-day movement.
+    # --- Volatility / VIX ---
     if vix is not None:
-        if vix >= 30:
-            score -= 2.0; bear.append(f"VIX {vix:.1f}로 위험회피가 강하며 최근 5일 {signed(vix5)}% 변화")
-        elif vix >= 24:
-            score -= 0.8; watch.append(f"VIX {vix:.1f}로 경계 구간이며 5일 변화 {signed(vix5)}%")
-        elif vix < 18:
-            score += 0.8; bull.append(f"VIX {vix:.1f}로 변동성 부담이 낮음")
+        if vix >= 25:
+            score -= 3
+            add_factor("VIX", "negative", 5, "변동성 스트레스가 높은 구간", f"VIX {fmt_num(vix)}")
+        elif vix >= 20:
+            score -= 1.5
+            add_factor("VIX", "negative", 4, "위험회피 신호가 평상시보다 높은 구간", f"VIX {fmt_num(vix)}")
+        elif vix <= 15:
+            score += 1.5
+            add_factor("VIX", "positive", 3, "시장 변동성 부담이 낮은 구간", f"VIX {fmt_num(vix)}")
         else:
-            watch.append(f"VIX {vix:.1f}로 중간 수준, 최근 5일 {signed(vix5)}%")
+            add_factor("VIX", "neutral", 2, "변동성은 중립적인 구간", f"VIX {fmt_num(vix)}")
 
+    # --- Dollar ---
     if dxy is not None:
-        if dxy >= 103:
-            score -= 0.8; bear.append(f"DXY {dxy:.1f}로 달러 부담이 높은 편")
-        elif dxy <= 99:
-            score += 0.5; bull.append(f"DXY {dxy:.1f}로 달러 부담이 상대적으로 낮음")
+        if dxy >= 105:
+            score -= 1.5
+            add_factor("달러", "negative", 3, "강한 달러가 위험자산에 부담을 줄 수 있는 구간", f"DXY {fmt_num(dxy)}")
+        elif dxy <= 100:
+            score += 1
+            add_factor("달러", "positive", 2, "달러 강세 부담이 상대적으로 낮은 구간", f"DXY {fmt_num(dxy)}")
         else:
-            watch.append(f"DXY {dxy:.1f}, 최근 5일 {signed(dxy5)}%로 방향 확인 필요")
+            add_factor("달러", "neutral", 2, "달러 방향성이 뚜렷하지 않은 구간", f"DXY {fmt_num(dxy)}")
 
+    # --- Rates ---
+    if y10 is not None:
+        if y10 >= 4.8:
+            score -= 2
+            add_factor("10년물 금리", "negative", 5, "장기금리 수준이 성장주 할인율에 부담", f"10Y {fmt_num(y10)}%")
+        elif y10 <= 4.2:
+            score += 1
+            add_factor("10년물 금리", "positive", 3, "장기금리 부담이 상대적으로 낮음", f"10Y {fmt_num(y10)}%")
+        else:
+            add_factor("10년물 금리", "neutral", 4, "장기금리가 중간 영역에 있어 방향 확인이 필요", f"10Y {fmt_num(y10)}%")
+
+    if y2 is not None:
+        if y10 is not None and y2 > y10:
+            score -= 1
+            add_factor("금리곡선", "negative", 3, "단기금리가 장기금리보다 높은 역전 상태", f"2Y {fmt_num(y2)}%, 10Y {fmt_num(y10)}%")
+        elif y10 is not None:
+            add_factor("금리곡선", "neutral", 2, "2Y-10Y 관계는 보조 변수로 관찰", f"2Y {fmt_num(y2)}%, 10Y {fmt_num(y10)}%")
+
+    # --- SOX / Nasdaq relative strength ---
+    if rs_1d is not None:
+        if rs_1d >= 1.0:
+            score += 2
+            add_factor("SOX 상대강도", "positive", 4, "반도체가 Nasdaq 대비 당일 상대적으로 강함", f"SOX-Nasdaq {rs_1d:+.2f}%p")
+        elif rs_1d <= -1.0:
+            score -= 2
+            add_factor("SOX 상대강도", "negative", 4, "반도체가 Nasdaq 대비 당일 상대적으로 약함", f"SOX-Nasdaq {rs_1d:+.2f}%p")
+        else:
+            add_factor("SOX 상대강도", "neutral", 3, "반도체와 Nasdaq의 당일 상대강도가 크게 벌어지지 않음", f"SOX-Nasdaq {rs_1d:+.2f}%p")
+    else:
+        add_factor("SOX 상대강도", "neutral", 2, "상대강도 계산에 필요한 동일시점 수익률 데이터가 부족함", "데이터 제한")
+
+    # --- Market direction ---
+    if nasdaq is not None:
+        # Price level alone is not directional, so use it only as context.
+        add_factor("Nasdaq 100", "neutral", 2, "시장 전반 위험선호의 보조 확인 변수", f"지수 {fmt_num(nasdaq)}")
+
+    # --- Oil ---
     if oil is not None:
         if oil >= 90:
-            score -= 0.7; bear.append(f"유가 {oil:.1f}로 인플레이션·금리 재상승 위험을 점검")
-        elif oil <= 70:
-            score += 0.3; bull.append(f"유가 {oil:.1f}로 물가 측면 부담이 비교적 낮음")
+            score -= 1
+            add_factor("WTI", "negative", 2, "높은 유가가 인플레이션/금리 부담으로 연결될 수 있음", f"WTI {fmt_num(oil)}")
         else:
-            watch.append(f"유가 {oil:.1f}, 5일 {signed(oil5)}%로 급등 여부 확인")
+            add_factor("WTI", "neutral", 1, "유가가 현재 SOXL 방향의 핵심 변수로 보이지 않음", f"WTI {fmt_num(oil)}")
 
-    # Semiconductor relative strength is a key adaptive input.
-    if rs5 is not None:
-        if rs5 >= 2:
-            score += 1.0; bull.append(f"SOX 5일 {sox5:+.1f}% vs Nasdaq {nasdaq5:+.1f}%로 반도체 상대강도가 {rs5:+.1f}%p 우위")
-        elif rs5 <= -2:
-            score -= 1.0; bear.append(f"SOX 5일 {sox5:+.1f}% vs Nasdaq {nasdaq5:+.1f}%로 상대강도가 {rs5:+.1f}%p 열위")
-        else:
-            watch.append(f"SOX와 Nasdaq의 5일 격차가 {rs5:+.1f}%p로 뚜렷한 주도권이 없음")
+    # Dominant factors: importance first, then absolute directional impact.
+    for f in factors:
+        f["impact"] = f["importance"] * (1 if f["direction"] == "positive" else -1 if f["direction"] == "negative" else 0)
 
-    # Rates: the actual level and today's direction are both shown when available.
-    rate_spread = None
-    if t10 is not None and t2 is not None:
-        rate_spread = t10 - t2
-        watch.append(f"10Y-2Y 스프레드 약 {rate_spread:+.2f}%p")
+    dominant_pos = sorted(
+        [f for f in factors if f["direction"] == "positive"],
+        key=lambda x: (x["importance"], abs(x["impact"])),
+        reverse=True
+    )[:3]
+    dominant_neg = sorted(
+        [f for f in factors if f["direction"] == "negative"],
+        key=lambda x: (x["importance"], abs(x["impact"])),
+        reverse=True
+    )[:3]
 
-    if score >= 3.5:
+    if score >= 3:
         regime = "강세 우위"
-    elif score <= -3.5:
+    elif score <= -3:
         regime = "약세 우위"
     else:
         regime = "중립·혼조"
 
-    # Reference probabilities adapt continuously to the score rather than jumping among fixed sets.
-    # Keep them informational only; they are not predictive probabilities.
-    bull_p = max(10, min(70, round(33 + score * 7)))
-    bear_p = max(10, min(70, round(33 - score * 7)))
-    base_p = 100 - bull_p - bear_p
-    if base_p < 15:
-        if bull_p > bear_p:
-            bull_p -= 15 - base_p
+    # Reference probabilities are descriptive outputs from the rule engine,
+    # not forecasts or trading recommendations.
+    if score >= 5:
+        probs = (55, 30, 15)
+    elif score >= 3:
+        probs = (45, 35, 20)
+    elif score <= -5:
+        probs = (15, 30, 55)
+    elif score <= -3:
+        probs = (20, 35, 45)
+    else:
+        probs = (30, 45, 25)
+
+    def factor_phrase(items, fallback):
+        if not items:
+            return fallback
+        return " + ".join(f["name"] for f in items)
+
+    bull_support = factor_phrase(dominant_pos, "추세와 위험선호 지표의 동시 개선")
+    bear_pressure = factor_phrase(dominant_neg, "추세 훼손과 위험회피 지표 악화")
+
+    # Adaptive transition conditions. These are generated from today's
+    # actual distances/levels rather than fixed sentences.
+    bull_trigger = []
+    bear_trigger = []
+    bull_break = []
+    bear_break = []
+
+    if d20 is not None:
+        bull_trigger.append(f"SOXL의 20일선 괴리율이 현재 {d20:+.2f}%에서 추가 개선")
+        bear_trigger.append(f"SOXL이 20일선({fmt_num(ma20)}) 아래로 재진입")
+    if d60 is not None:
+        if d60 >= 0:
+            bull_trigger.append(f"60일선 위 {d60:.2f}% 지지 유지")
+            bear_break.append(f"60일선({fmt_num(ma60)}) 하향 이탈")
         else:
-            bear_p -= 15 - base_p
-        base_p = 15
+            bull_trigger.append(f"60일선({fmt_num(ma60)}) 회복 후 안착")
+            bear_trigger.append(f"60일선 아래 약세가 지속")
+    if d200 is not None:
+        if d200 >= 0:
+            bull_break.append(f"200일선({fmt_num(ma200)}) 하향 이탈")
+        else:
+            bull_trigger.append(f"200일선({fmt_num(ma200)}) 회복 시 중장기 추세 개선 확인")
 
-    # Dynamic trigger thresholds: use today's actual distances as the starting point,
-    # then create small confirmation bands around the nearest MA / risk boundary.
-    def trigger_up() -> str:
-        parts = []
-        if pos20 is not None:
-            parts.append(f"20일선({num(ma20)})을 {max(0.5, pos20 + 0.8):+.1f}% 상회")
-        if pos60 is not None:
-            parts.append(f"60일선({num(ma60)}) 위에서 안착")
-        if rs5 is not None:
-            parts.append(f"SOX-Nasdaq 5일 상대강도 {max(1.0, rs5 + 1.0):+.1f}%p 이상 개선")
-        if vix is not None:
-            parts.append(f"VIX {max(17.0, vix - 1.5):.1f} 이하로 안정")
-        return " + ".join(parts[:4]) or "현재 확인 가능한 추세·위험지표가 동시에 개선"
+    if vix is not None:
+        if vix >= 20:
+            bull_trigger.append(f"VIX {vix:.1f} 부근에서 안정·하락")
+            bear_break.append(f"VIX가 현재 {vix:.1f}보다 추가 상승")
+        else:
+            bull_trigger.append(f"VIX가 현재 {vix:.1f} 부근의 낮은 변동성 유지")
+            bear_trigger.append(f"VIX가 20선 위로 재상승")
+    if dxy is not None:
+        if dxy >= 105:
+            bull_trigger.append(f"DXY {dxy:.1f}보다 의미 있게 하락")
+        elif dxy <= 100:
+            bear_trigger.append(f"DXY가 현재 {dxy:.1f}에서 재상승")
+        else:
+            bull_trigger.append(f"DXY가 현재 {dxy:.1f}에서 추가 상승하지 않음")
 
-    def trigger_mid() -> str:
-        parts = []
-        if pos20 is not None:
-            parts.append(f"20일선과의 괴리 {pos20:+.1f}% 부근에서 방향 확인")
-        if rs5 is not None:
-            parts.append(f"SOX 상대강도 {rs5:+.1f}%p 안팎 유지")
-        if vix is not None:
-            parts.append(f"VIX {vix:.1f} 부근에서 급등하지 않음")
-        return " + ".join(parts[:3]) or "핵심 지표가 서로 엇갈리는 상태 유지"
+    if y10 is not None:
+        if y10 >= 4.8:
+            bull_trigger.append(f"10Y {y10:.2f}%의 상승 압력 완화")
+            bear_trigger.append(f"10Y가 현재 {y10:.2f}%에서 추가 상승")
+        elif y10 <= 4.2:
+            bear_trigger.append(f"10Y가 {y10:.2f}%에서 재상승")
+        else:
+            bull_trigger.append(f"10Y가 현재 {y10:.2f}% 부근에서 안정")
+            bear_trigger.append(f"10Y가 현재 {y10:.2f}%보다 상승")
 
-    def trigger_down() -> str:
-        parts = []
-        if pos20 is not None:
-            parts.append(f"20일선({num(ma20)}) 재이탈")
-        if pos60 is not None:
-            parts.append(f"60일선({num(ma60)}) 아래에서 회복 실패")
-        if rs5 is not None:
-            parts.append(f"SOX-Nasdaq 상대강도 {min(-1.0, rs5 - 1.0):+.1f}%p 이하")
-        if vix is not None:
-            parts.append(f"VIX {vix + 2.0:.1f} 이상 확대")
-        return " + ".join(parts[:4]) or "추세 약화와 위험지표 악화가 동시에 확인"
+    if rs_1d is not None:
+        if rs_1d < 0:
+            bull_trigger.append(f"SOX-Nasdaq 상대강도가 현재 {rs_1d:+.2f}%p에서 반전")
+            bear_trigger.append(f"SOX가 Nasdaq 대비 약세를 확대")
+        else:
+            bull_trigger.append(f"SOX의 Nasdaq 대비 상대강도 {rs_1d:+.2f}%p 이상 유지")
+            bear_trigger.append(f"SOX 상대강도가 음(-)으로 전환")
 
-    earnings_lines = []
-    for e in earnings:
-        eps = num(e.eps_est) if e.eps_est is not None else "N/A"
-        rev = num(e.revenue_est, 0) if e.revenue_est is not None else "N/A"
-        earnings_lines.append(f"{e.ticker}({e.name}) {e.date} / EPS 예상 {eps} / 매출 예상 {rev}")
+    if not bull_trigger:
+        bull_trigger.append("추세·변동성·금리 변수 중 2개 이상이 동시에 개선되는지 확인")
+    if not bear_trigger:
+        bear_trigger.append("추세·변동성·금리 변수 중 2개 이상이 동시에 악화되는지 확인")
+    if not bull_break:
+        bull_break.append("주요 이동평균 재이탈과 위험회피 지표 동반 악화를 확인")
+    if not bear_break:
+        bear_break.append("주요 이동평균 회복과 위험회피 지표 완화를 확인")
+
+    # Scenario-specific narratives adapt to dominant factors.
+    bull_text = f"{bull_support}가 유지되면서 SOXL 추세가 추가 개선되는 경로."
+    base_text = f"{factor_phrase(dominant_pos[:1], '상승 요인')}와 {factor_phrase(dominant_neg[:1], '하락 요인')}가 맞물려 방향성이 쉽게 확정되지 않는 경로."
+    bear_text = f"{bear_pressure}가 이어지면서 SOXL의 주요 지지 구간이 훼손되는 경로."
+
+    # Highest-importance variables for today's checklist.
+    checklist = sorted(
+        factors,
+        key=lambda x: (x["importance"], abs(x["impact"])),
+        reverse=True
+    )[:6]
 
     return {
         "regime": regime,
         "score": score,
-        "bull": bull_p, "base": base_p, "bear": bear_p,
-        "bull_reasons": bull or ["현재 추세·반도체 상대강도 중 개선되는 항목이 있는지 확인"],
-        "bear_reasons": bear or ["현재 위험지표 중 악화되는 항목이 추세 약화로 연결되는지 확인"],
-        "watch": watch or ["SOXL 추세와 금리·달러·VIX·SOX 상대강도의 방향을 함께 확인"],
-        "earnings": earnings_lines,
-        "rate_comment": f"2Y {num(t2)} / 10Y {num(t10)} / 스프레드 {num(rate_spread)}%p",
-        "market_comment": f"SOX {num(sox)} / Nasdaq {num(nasdaq)} / SOX-Nasdaq 5일 격차 {signed(rs5)}%p",
-        "risk_comment": f"유가 {num(oil)} / DXY {num(dxy)} / VIX {num(vix)}",
-        "momentum_comment": f"SOXL 1일 {pct(ret1)} / 5일 {pct(soxl5)} / 20일 {pct(soxl20)}",
-        "ma_comment": f"20일선 괴리 {signed(pos20)}% / 60일선 {signed(pos60)}% / 200일선 {signed(pos200)}%",
-        "trigger_up": trigger_up(),
-        "trigger_mid": trigger_mid(),
-        "trigger_down": trigger_down(),
+        "probabilities": probs,
+        "factors": factors,
+        "dominant_positive": dominant_pos,
+        "dominant_negative": dominant_neg,
+        "checklist": checklist,
+        "bull_text": bull_text,
+        "base_text": base_text,
+        "bear_text": bear_text,
+        "bull_trigger": bull_trigger[:4],
+        "base_trigger": [
+            "현재 가장 중요한 강세·약세 변수의 방향이 서로 엇갈리는지 확인",
+            "SOXL이 주요 이동평균 주변에서 어느 쪽으로 이탈하는지 확인",
+            "금리·VIX·달러 중 2개 이상이 같은 방향으로 움직이는지 확인",
+        ],
+        "bear_trigger": bear_trigger[:4],
+        "bull_break": bull_break[:3],
+        "bear_break": bear_break[:3],
+        "bull_support": bull_support,
+        "bear_pressure": bear_pressure,
+        "earnings": earnings,
     }
 
 
-def build_report(now_utc: dt.datetime) -> str:
-    today, next_trade = target_dates(now_utc)
-    agent_url, _agent_text = fetch_agentnews_00z(today)
-    tech = technical_snapshot()
-    macro = fetch_macro()
-    holdings = parse_holdings_from_direxion()
-    earnings = earnings_scan(holdings, today, next_trade)
-    a = scenario_analysis(tech, macro, earnings)
 
-    lines: list[str] = []
-    lines.append("📊 SOXL 일일 시나리오와 변수 정리")
-    lines.append(f"기준시각: {now_utc.astimezone(KST):%Y-%m-%d %H:%M KST}")
+def build_report(soxl, macro, earnings, agent_url=None):
+    a = scenario_analysis(soxl, macro, earnings)
+    now_kst = datetime.now(timezone.utc).astimezone(
+        timezone(timedelta(hours=9))
+    )
+
+    lines = []
+    lines.append("📊 SOXL 일일 적응형 시나리오와 변수 정리")
+    lines.append(f"기준시각: {now_kst:%Y-%m-%d %H:%M} KST")
     lines.append("")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("① 오늘 시장 상황")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(
+        f"• SOXL: {num(soxl.get('close'))} | 1일 {pct(soxl.get('ret_1d'))} | "
+        f"5일 {pct(soxl.get('ret_5d'))} | 20일 {pct(soxl.get('ret_20d'))}"
+    )
+    lines.append(
+        f"• 이동평균 괴리: 20일선 {pct(soxl.get('ma20_dist'))} | "
+        f"60일선 {pct(soxl.get('ma60_dist'))} | 200일선 {pct(soxl.get('ma200_dist'))}"
+    )
+    for key in ["2Y Treasury", "10Y Treasury", "VIX", "DXY", "WTI"]:
+        if key in macro:
+            lines.append(f"• {key}: {num(macro.get(key))}")
 
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("① 현재 시장 상태")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"• SOXL: {num(tech.get('close'))}")
-    lines.append(f"• 모멘텀: {a['momentum_comment']}")
-    lines.append(f"• 이동평균 위치: {a['ma_comment']}")
-    lines.append(f"• 금리: {a['rate_comment']}")
-    lines.append(f"• 반도체/시장: {a['market_comment']}")
-    lines.append(f"• 위험지표: {a['risk_comment']}")
     lines.append("")
-
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append("② 오늘의 종합 판단")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"현재 상태: {a['regime']} (적응형 점수 {a['score']:+.1f})")
-    lines.append(f"오늘의 핵심 해석: {a['bull_reasons'][0] if a['score'] >= 0 and a['bull_reasons'] else a['bear_reasons'][0]}")
-    lines.append(f"반대 신호: {a['bear_reasons'][0] if a['score'] >= 0 else a['bull_reasons'][0]}")
-    lines.append("판단은 매일 새로 계산된 가격·추세·금리·달러·변동성·반도체 상대강도를 함께 반영합니다.")
-    lines.append("")
+    lines.append(f"현재 상태: {a['regime']}")
+    lines.append(f"적응형 시장점수: {a['score']:+.1f}")
+    lines.append(
+        "→ 오늘 데이터에서 영향도가 가장 큰 변수들을 기준으로 "
+        "강세·기준·약세 경로를 매일 다시 구성합니다."
+    )
 
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("③ 강세 시나리오")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"참고 비중(규칙 기반): {a['bull']}%")
-    for x in a["bull_reasons"][:4]:
-        lines.append(f"• {x}")
-    lines.append(f"→ 오늘 기준 강세 전환 조건: {a['trigger_up']}")
     lines.append("")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("③ 주요 변수의 영향 방향 · 중요도")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    for f in sorted(a["factors"], key=lambda x: x["importance"], reverse=True):
+        icon = "🟢" if f["direction"] == "positive" else "🔴" if f["direction"] == "negative" else "🟡"
+        direction = "상방" if f["direction"] == "positive" else "하방" if f["direction"] == "negative" else "중립"
+        lines.append(
+            f"{icon} {f['name']} | {direction} | 중요도 {f['importance']}/5"
+        )
+        lines.append(f"   {f['detail']} ({f['evidence']})")
 
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("④ 기준 시나리오")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"참고 비중(규칙 기반): {a['base']}%")
-    for x in a["watch"][:3]:
-        lines.append(f"• {x}")
-    lines.append(f"→ 오늘 기준 중립 유지 조건: {a['trigger_mid']}")
     lines.append("")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("④ 강세 시나리오")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(f"참고 가능성: {a['probabilities'][0]}%")
+    lines.append(f"• {a['bull_text']}")
+    lines.append("• 오늘의 강세 핵심: " + a["bull_support"])
+    lines.append("• 강세로 전환하려면:")
+    for x in a["bull_trigger"]:
+        lines.append(f"  - {x}")
+    lines.append("• 강세 시나리오가 깨지는 조건:")
+    for x in a["bull_break"]:
+        lines.append(f"  - {x}")
 
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("⑤ 약세 시나리오")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"참고 비중(규칙 기반): {a['bear']}%")
-    for x in a["bear_reasons"][:4]:
-        lines.append(f"• {x}")
-    lines.append(f"→ 오늘 기준 약세 전환 조건: {a['trigger_down']}")
     lines.append("")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("⑤ 기준 시나리오")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(f"참고 가능성: {a['probabilities'][1]}%")
+    lines.append(f"• {a['base_text']}")
+    for x in a["base_trigger"]:
+        lines.append(f"• 체크: {x}")
 
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("⑥ 오늘 반드시 체크할 변수")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    # Ranked dynamically: items that contributed most to today's score/uncertainty are shown first.
-    ranked_watch = a["watch"][:]
-    if a["score"] > 0:
-        ranked_watch = a["bull_reasons"][:2] + ranked_watch
-    elif a["score"] < 0:
-        ranked_watch = a["bear_reasons"][:2] + ranked_watch
-    for i, x in enumerate(ranked_watch[:6], 1):
-        lines.append(f"{i}. {x}")
     lines.append("")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("⑥ 약세 시나리오")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(f"참고 가능성: {a['probabilities'][2]}%")
+    lines.append(f"• {a['bear_text']}")
+    lines.append("• 오늘의 약세 핵심: " + a["bear_pressure"])
+    lines.append("• 약세로 전환하려면:")
+    for x in a["bear_trigger"]:
+        lines.append(f"  - {x}")
+    lines.append("• 약세 시나리오가 깨지는 조건:")
+    for x in a["bear_break"]:
+        lines.append(f"  - {x}")
 
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("⑦ 반도체 실적 이벤트")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    if a["earnings"]:
-        for x in a["earnings"]:
-            lines.append(f"• {x}")
-        lines.append("• 오늘 이벤트의 중요도는 해당 종목 비중과 발표 결과가 SOX 상대강도에 미치는 영향까지 함께 확인")
-    else:
-        lines.append(f"• {today} 및 다음 미국 거래일 {next_trade} 기준 상위 구성종목에서 확인된 이벤트 없음")
-        lines.append("• 일정이 없는 날은 실적보다 금리·달러·VIX·SOX 상대강도의 변화가 당일 변수에서 우선")
     lines.append("")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("⑦ 오늘 반드시 체크할 변수")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    for i, f in enumerate(a["checklist"], 1):
+        icon = "🟢" if f["direction"] == "positive" else "🔴" if f["direction"] == "negative" else "🟡"
+        lines.append(f"{i}. {icon} {f['name']} — 중요도 {f['importance']}/5")
+        lines.append(f"   {f['evidence']}")
 
+    lines.append("")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append("⑧ 시나리오 전환 트리거")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"🟢 강세 전환: {a['trigger_up']}")
-    lines.append(f"🟡 중립 유지: {a['trigger_mid']}")
-    lines.append(f"🔴 약세 전환: {a['trigger_down']}")
-    lines.append("※ 위 트리거는 고정 문구가 아니라 매일 수집된 수치에서 재계산됩니다.")
-    lines.append("")
+    lines.append("🟢 강세 전환")
+    for x in a["bull_trigger"]:
+        lines.append(f"  • {x}")
+    lines.append("🟡 중립 유지")
+    for x in a["base_trigger"]:
+        lines.append(f"  • {x}")
+    lines.append("🔴 약세 전환")
+    for x in a["bear_trigger"]:
+        lines.append(f"  • {x}")
 
+    lines.append("")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("⑨ 데이터 출처 / 주의사항")
+    lines.append("⑨ 반도체 실적 이벤트")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("• 시장가격/기술지표: Yahoo Finance 데이터")
-    lines.append("• 구성종목: Direxion SOXL 페이지 우선 확인")
-    lines.append("• 뉴스: AgentNews")
-    lines.append("• 시나리오 비중은 관측값을 요약하기 위한 규칙 기반 참고치이며 미래 결과의 확률을 의미하지 않습니다.")
+    if earnings:
+        for e in earnings[:8]:
+            lines.append(f"• {e}")
+    else:
+        lines.append("• 현재 수집된 주요 구성종목 실적 이벤트 없음")
+
+    lines.append("")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("⑩ 데이터 출처 / 주의사항")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    if agent_url:
+        lines.append(f"• AgentNews 00:00 UTC 확인: {agent_url}")
+    lines.append("• 시나리오 확률은 당일 데이터에 대한 규칙 기반 참고치이며 예측·매매신호가 아닙니다.")
+    lines.append("• 매일 새로 수집된 가격·금리·변동성·달러·반도체 상대강도를 이용해 문구와 트리거를 재생성합니다.")
 
     return "\n".join(lines)
+
 
 def send_telegram(text: str) -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+.kakao_token.json
+report_*.md
+report_*.txt
