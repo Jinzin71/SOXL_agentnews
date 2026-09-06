@@ -332,7 +332,174 @@ def trend_word(value: float | None, positive: str, negative: str, neutral: str =
         return negative
     return neutral
 
+def build_economic_indicator_section(
+    agent_text: str | None,
+    today: dt.date,
+    next_trade: dt.date,
+) -> list[str]:
+    """
+    AgentNews 00:00 UTC update에서 당일/다음 거래일 경제지표 관련 내용을 추출하고,
+    주요 지표별 결과 구간에 따른 SOXL 영향 해석을 추가한다.
 
+    주의:
+    - AgentNews에 명시된 예상치/이전치가 있는 경우 이를 표시한다.
+    - 정확한 consensus가 없는 경우 임의로 숫자를 만들지 않는다.
+    """
+
+    lines = []
+
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("⑪ 당일·다음 거래일 경제지표 시나리오")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+
+    if not agent_text:
+        lines.append("• 경제지표 원문을 가져오지 못했습니다.")
+        return lines
+
+    text = agent_text.replace("\r", "\n")
+
+    # 경제지표 관련 키워드
+    keywords = [
+        "CPI",
+        "Core CPI",
+        "PPI",
+        "Core PPI",
+        "PCE",
+        "Core PCE",
+        "ISM",
+        "PMI",
+        "Retail Sales",
+        "소매판매",
+        "비농업",
+        "고용",
+        "실업률",
+        "신규실업수당",
+        "Initial Claims",
+        "Nonfarm",
+        "Payroll",
+        "Unemployment",
+        "JOLTS",
+        "ADP",
+        "GDP",
+        "Fed",
+        "FOMC",
+        "금리",
+        "물가",
+        "인플레이션",
+        "소비자물가",
+        "생산자물가",
+    ]
+
+    relevant_lines = []
+
+    for raw in text.splitlines():
+        line = raw.strip()
+
+        if not line:
+            continue
+
+        low = line.lower()
+
+        if any(k.lower() in low for k in keywords):
+            relevant_lines.append(line)
+
+    # 중복 제거
+    unique_lines = []
+    seen = set()
+
+    for line in relevant_lines:
+        key = re.sub(r"\s+", " ", line)
+
+        if key not in seen:
+            seen.add(key)
+            unique_lines.append(line)
+
+    # 너무 긴 원문을 그대로 보내지 않도록 제한
+    unique_lines = unique_lines[:20]
+
+    if not unique_lines:
+        lines.append("• AgentNews에서 주요 경제지표 관련 내용을 찾지 못했습니다.")
+        return lines
+
+    lines.append("📅 오늘 / 다음 거래일 발표 여부")
+    lines.append(f"• 오늘: {today.isoformat()}")
+    lines.append(f"• 다음 미국 거래일: {next_trade.isoformat()}")
+    lines.append("")
+
+    for line in unique_lines:
+        lines.append(f"• {line}")
+
+    lines.append("")
+    lines.append("📌 지표별 SOXL 해석 기준")
+
+    # ---------------------------------------------------------
+    # CPI
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ CPI / Core CPI")
+    lines.append("• 물가 예상보다 낮음 → 금리 하락 기대 ↑ → Nasdaq·반도체 우호적 → SOXL 상방")
+    lines.append("• 예상 부근 → 기존 금리 경로 유지 → SOXL 영향 제한적")
+    lines.append("• 예상보다 높음 → 금리 상승 압력 ↑ → 성장주 할인율 상승 → SOXL 하방")
+    lines.append("• 특히 Core CPI의 MoM이 예상보다 높으면 단순 Headline CPI보다 경계")
+
+    # ---------------------------------------------------------
+    # PPI
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ PPI / Core PPI")
+    lines.append("• 예상보다 낮음 → 생산단계 물가 압력 완화 → 금리 부담 ↓ → SOXL 우호적")
+    lines.append("• 예상 부근 → 영향 중립")
+    lines.append("• 예상보다 높음 → CPI/PCE 경로에 대한 우려 ↑ → 금리 상승 → SOXL 부담")
+
+    # ---------------------------------------------------------
+    # PCE
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ PCE / Core PCE")
+    lines.append("• 예상보다 낮음 → Fed 물가 목표 접근 기대 ↑ → SOXL 우호적")
+    lines.append("• 예상 부근 → 금리·Nasdaq 반응이 핵심")
+    lines.append("• 예상보다 높음 → Fed 인하 기대 후퇴 → 금리 상승 → SOXL 부담")
+
+    # ---------------------------------------------------------
+    # 고용
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ 고용 / Nonfarm Payrolls / 실업률")
+    lines.append("• 고용 둔화 + 실업률 상승이 완만하게 나타남 → 금리 하락 기대 → SOXL 우호적")
+    lines.append("• 고용 과열 + 임금/실업률 강세 → Fed 매파적 경계 → SOXL 부담")
+    lines.append("• 고용 급격한 악화 → 처음에는 금리 하락으로 호재일 수 있으나 경기침체 우려가 커지면 SOXL 악재")
+
+    # ---------------------------------------------------------
+    # Retail Sales
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ Retail Sales")
+    lines.append("• 예상보다 강함 → 경기에는 긍정적이나 금리 상승 압력이 커질 수 있음")
+    lines.append("• 예상보다 약함 → 금리에는 우호적일 수 있으나 경기둔화 우려가 커지면 반도체에는 부정적")
+    lines.append("• 따라서 Retail Sales는 '강할수록 무조건 SOXL 호재'가 아님")
+
+    # ---------------------------------------------------------
+    # ISM / PMI
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("▶ ISM / PMI")
+    lines.append("• 제조업 회복 + 물가 하락 → 반도체에 가장 이상적인 조합")
+    lines.append("• 제조업 회복 + 가격지수 상승 → 경기에는 좋지만 금리 부담")
+    lines.append("• 제조업 급락 → 경기침체 우려로 SOXL 부담")
+
+    # ---------------------------------------------------------
+    # 핵심 판단 방법
+    # ---------------------------------------------------------
+    lines.append("")
+    lines.append("🎯 SOXL 핵심 판정 순서")
+    lines.append("1. 경제지표가 예상보다 좋은가/나쁜가")
+    lines.append("2. 그 결과 2Y·10Y 금리가 어느 방향으로 움직이는가")
+    lines.append("3. Nasdaq/SOX가 금리 변화를 어떻게 해석하는가")
+    lines.append("4. SOXL이 주요 이동평균 위/아래에서 어떻게 반응하는가")
+    lines.append("")
+    lines.append("→ 경제지표 자체보다 '지표 → 금리 → Nasdaq/SOX → SOXL'의 연결고리를 우선합니다.")
+
+    return lines
 
 def scenario_analysis(soxl, macro, earnings):
     """
@@ -660,7 +827,15 @@ def scenario_analysis(soxl, macro, earnings):
 
 
 
-def build_report(soxl, macro, earnings, agent_url=None):
+def build_report(
+    soxl,
+    macro,
+    earnings,
+    agent_url=None,
+    agent_text=None,
+    today=None,
+    next_trade=None,
+):
     a = scenario_analysis(soxl, macro, earnings)
     now_kst = datetime.now(timezone.utc).astimezone(
         timezone(timedelta(hours=9))
@@ -778,14 +953,18 @@ def build_report(soxl, macro, earnings, agent_url=None):
     else:
         lines.append("• 현재 수집된 주요 구성종목 실적 이벤트 없음")
 
-    lines.append("")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("⑩ 데이터 출처 / 주의사항")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    if agent_url:
-        lines.append(f"• AgentNews 00:00 UTC 확인: {agent_url}")
-    lines.append("• 시나리오 확률은 당일 데이터에 대한 규칙 기반 참고치이며 예측·매매신호가 아닙니다.")
-    lines.append("• 매일 새로 수집된 가격·금리·변동성·달러·반도체 상대강도를 이용해 문구와 트리거를 재생성합니다.")
+    # ---------------------------------------------------------
+    # ⑪ 경제지표
+    # ---------------------------------------------------------
+    if agent_text is not None and today is not None and next_trade is not None:
+        economic_lines = build_economic_indicator_section(
+            agent_text,
+            today,
+            next_trade,
+        )
+        lines.extend(economic_lines)
+
+    return "\n".join(lines)
 
     return "\n".join(lines)
 
@@ -842,7 +1021,7 @@ def main() -> int:
     today, next_trade = target_dates(now_utc)
 
     # Fetch every input used by the adaptive report engine.
-    agent_url, _agent_text = fetch_agentnews_00z(today)
+    agent_url, agent_text = fetch_agentnews_00z(today)
     soxl = technical_snapshot()
     macro = fetch_macro()
 
@@ -862,19 +1041,52 @@ def main() -> int:
     holdings = parse_holdings_from_direxion()
     earnings = earnings_scan(holdings, today, next_trade)
 
-    report = build_report(soxl, macro, earnings, agent_url=agent_url)
+def build_kakao_report(report: str) -> str:
+    """
+    전체 리포트에서 ①, ⑧, ⑨, ⑪ 항목만 추출한다.
+    """
+
+    section_numbers = {"①", "⑧", "⑨", "⑪"}
+
+    lines = report.splitlines()
+
+    selected = []
+    current_section = None
+
+    for line in lines:
+        # 섹션 시작 탐지
+        m = re.match(r"^([①②③④⑤⑥⑦⑧⑨⑩⑪])\s", line)
+
+        if m:
+            current_section = m.group(1)
+
+        if current_section in section_numbers:
+            selected.append(line)
+
+    return "\n".join(selected).strip()
+    
+    report = build_report(
+    soxl,
+    macro,
+    earnings,
+    agent_url=agent_url,
+    agent_text=agent_text,
+    today=today,
+    next_trade=next_trade,
+)
     Path("latest_soxl_report.txt").write_text(report, encoding="utf-8")
 
     errors = []
     try:
-        send_telegram(report)
+    send_telegram(report)
     except Exception as e:
-        errors.append(f"Telegram: {e}")
+    errors.append(f"Telegram: {e}")
 
     try:
-        send_kakao(report)
+    kakao_report = build_kakao_report(report)
+    send_kakao(kakao_report)
     except Exception as e:
-        errors.append(f"Kakao: {e}")
+    errors.append(f"Kakao: {e}")
 
     if errors:
         print("\n".join(errors), file=sys.stderr)
