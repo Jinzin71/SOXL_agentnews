@@ -1446,9 +1446,9 @@ def send_kakao(text: str) -> None:
 
 def build_kakao_report(report: str) -> str:
     """
-    전체 리포트에서 ①, ②, ⑧, ⑨ 항목만 추출한다.
+    전체 리포트에서 ①, ⑧, ⑨, ⑪ 항목만 추출한다.
     """
-    section_numbers = {"①", "②", "⑧", "⑨"}
+    section_numbers = {"①", "⑧", "⑨", "⑪"}
 
     lines = report.splitlines()
     selected = []
