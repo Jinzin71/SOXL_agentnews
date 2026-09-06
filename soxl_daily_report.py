@@ -837,7 +837,31 @@ def send_kakao(text: str) -> None:
 
 
 def main() -> int:
-    report = build_report(utc_now())
+    now_utc = utc_now()
+    today, next_trade = target_dates(now_utc)
+
+    # Fetch every input used by the adaptive report engine.
+    agent_url, _agent_text = fetch_agentnews_00z(today)
+    soxl = technical_snapshot()
+    macro = fetch_macro()
+
+    # Convert SOXL technical snapshot into the names used by the report engine.
+    soxl["ma20_dist"] = relative_position(soxl.get("close"), soxl.get("ma20"))
+    soxl["ma60_dist"] = relative_position(soxl.get("close"), soxl.get("ma60"))
+    soxl["ma200_dist"] = relative_position(soxl.get("close"), soxl.get("ma200"))
+    soxl["ret_1d"] = soxl.get("ret1")
+    soxl["ret_5d"] = soxl.get("ret5")
+    soxl["ret_20d"] = soxl.get("ret20")
+
+    # Daily relative-strength inputs for SOX versus Nasdaq.
+    macro["SOX_1d"] = safe_ret(MACRO_TICKERS["SOX"], 1)
+    macro["Nasdaq 100_1d"] = safe_ret(MACRO_TICKERS["Nasdaq"], 1)
+    macro["Nasdaq 100"] = macro.get("Nasdaq")
+
+    holdings = parse_holdings_from_direxion()
+    earnings = earnings_scan(holdings, today, next_trade)
+
+    report = build_report(soxl, macro, earnings, agent_url=agent_url)
     Path("latest_soxl_report.txt").write_text(report, encoding="utf-8")
 
     errors = []
