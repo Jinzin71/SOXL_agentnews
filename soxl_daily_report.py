@@ -57,8 +57,15 @@ MACRO_TICKERS = {
     "VIX": "^VIX",
 }
 
-# Official FRED series for the actual U.S. 2-Year Treasury constant-maturity yield.
-# Source: Board of Governors of the Federal Reserve System, series DGS2.
+# Primary source: U.S. Treasury official Daily Treasury Par Yield Curve.
+# Fallback source: FRED DGS2 (2-Year Constant Maturity Treasury yield).
+#
+# We deliberately do NOT use Yahoo ^IRX because ^IRX is a 13-week Treasury
+# bill yield, not the 2-year Treasury yield.
+TREASURY_RATES_URL = (
+    "https://home.treasury.gov/resource-center/data-chart-center/"
+    "interest-rates/TextView"
+)
 FRED_2Y_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
 
 # Fallback list only. The report prefers live Direxion holdings.
@@ -189,19 +196,168 @@ def technical_snapshot() -> dict[str, Any]:
     return out
 
 
+def treasury_yield_url(year: int | None = None) -> str:
+    """
+    Build the official U.S. Treasury Daily Treasury Par Yield Curve URL.
+    """
+    if year is None:
+        year = datetime.now(UTC).year
+
+    return (
+        f"{TREASURY_RATES_URL}"
+        f"?field_tdr_date_value={year}"
+        "&type=daily_treasury_yield_curve"
+    )
+
+
+def _empty_2y_result(source: str) -> dict[str, Any]:
+    return {
+        "value": None,
+        "date": None,
+        "previous_value": None,
+        "previous_date": None,
+        "change_bp": None,
+        "source": source,
+    }
+
+
+def _build_2y_result(
+    latest_value: float,
+    latest_date: dt.date,
+    previous_value: float | None,
+    previous_date: dt.date | None,
+    source: str,
+) -> dict[str, Any]:
+    return {
+        "value": latest_value,
+        "date": latest_date,
+        "previous_value": previous_value,
+        "previous_date": previous_date,
+        "change_bp": (
+            (latest_value - previous_value) * 100.0
+            if previous_value is not None
+            else None
+        ),
+        "source": source,
+    }
+
+
+def fetch_treasury_2y() -> dict[str, Any]:
+    """
+    Fetch the actual U.S. 2-Year Treasury constant-maturity yield from the
+    official U.S. Treasury Daily Treasury Par Yield Curve page.
+
+    The parser looks for the official Date / 2 Yr table columns. Both the
+    current and previous calendar year are checked to make the function
+    robust around year boundaries.
+    """
+    source = "U.S. Treasury Daily Par Yield Curve"
+
+    try:
+        current_year = datetime.now(UTC).year
+        years_to_try = [current_year]
+        if current_year > 2000:
+            years_to_try.append(current_year - 1)
+
+        frames: list[pd.DataFrame] = []
+
+        for year in years_to_try:
+            url = treasury_yield_url(year)
+            r = requests.get(
+                url,
+                headers={
+                    **HEADERS,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                },
+                timeout=25,
+            )
+            r.raise_for_status()
+
+            try:
+                tables = pd.read_html(io.StringIO(r.text))
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Treasury yield table parsing failed for {year}: {exc}"
+                ) from exc
+
+            for table in tables:
+                if table is None or table.empty:
+                    continue
+
+                df = table.copy()
+                df.columns = [str(c).strip() for c in df.columns]
+
+                if "Date" in df.columns and "2 Yr" in df.columns:
+                    work = df[["Date", "2 Yr"]].copy()
+                    work["Date"] = pd.to_datetime(
+                        work["Date"], errors="coerce"
+                    )
+                    work["2 Yr"] = pd.to_numeric(
+                        work["2 Yr"], errors="coerce"
+                    )
+                    work = work.dropna(subset=["Date", "2 Yr"])
+
+                    if not work.empty:
+                        frames.append(work)
+
+        if not frames:
+            raise RuntimeError(
+                "Treasury Daily Par Yield Curve table with Date/2 Yr columns was not found."
+            )
+
+        combined = (
+            pd.concat(frames, ignore_index=True)
+            .drop_duplicates(subset=["Date"])
+            .sort_values("Date")
+        )
+
+        if combined.empty:
+            raise RuntimeError(
+                "Treasury returned no usable 2-Year observations."
+            )
+
+        latest = combined.iloc[-1]
+        previous = combined.iloc[-2] if len(combined) >= 2 else None
+
+        latest_value = float(latest["2 Yr"])
+        latest_date = latest["Date"].date()
+        previous_value = (
+            float(previous["2 Yr"]) if previous is not None else None
+        )
+        previous_date = (
+            previous["Date"].date() if previous is not None else None
+        )
+
+        return _build_2y_result(
+            latest_value,
+            latest_date,
+            previous_value,
+            previous_date,
+            source,
+        )
+
+    except Exception as exc:
+        print(
+            f"Treasury 2Y fetch failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return _empty_2y_result(source)
+
+
 def fetch_fred_2y() -> dict[str, Any]:
     """
-    Fetch the actual U.S. 2-Year Treasury constant-maturity yield (FRED DGS2).
-
-    Returns the latest available observation, its observation date, the prior
-    available observation and the daily change in basis points. FRED is used
-    deliberately instead of Yahoo ^IRX because ^IRX represents a 13-week
-    Treasury bill yield.
+    Fallback source: FRED DGS2, the U.S. 2-Year Treasury constant-maturity
+    yield. The CSV endpoint is used so no FRED API key is required.
     """
+    source = "FRED DGS2"
+
     try:
         r = requests.get(
             FRED_2Y_URL,
-            headers=HEADERS,
+            headers={
+                **HEADERS,
+                "Accept": "text/csv,text/plain,*/*;q=0.8",
+            },
             timeout=25,
         )
         r.raise_for_status()
@@ -221,37 +377,71 @@ def fetch_fred_2y() -> dict[str, Any]:
         previous = df.iloc[-2] if len(df) >= 2 else None
 
         latest_value = float(latest["DGS2"])
-        previous_value = float(previous["DGS2"]) if previous is not None else None
+        latest_date = latest["DATE"].date()
+        previous_value = (
+            float(previous["DGS2"]) if previous is not None else None
+        )
+        previous_date = (
+            previous["DATE"].date() if previous is not None else None
+        )
 
-        return {
-            "value": latest_value,
-            "date": latest["DATE"].date(),
-            "previous_value": previous_value,
-            "previous_date": previous["DATE"].date() if previous is not None else None,
-            "change_bp": (
-                (latest_value - previous_value) * 100.0
-                if previous_value is not None
-                else None
-            ),
-            "source": "FRED DGS2",
-        }
+        return _build_2y_result(
+            latest_value,
+            latest_date,
+            previous_value,
+            previous_date,
+            source,
+        )
+
     except Exception as exc:
-        print(f"FRED DGS2 fetch failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return {
-            "value": None,
-            "date": None,
-            "previous_value": None,
-            "previous_date": None,
-            "change_bp": None,
-            "source": "FRED DGS2",
-        }
+        print(
+            f"FRED DGS2 fetch failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return _empty_2y_result(source)
+
+
+def fetch_2y_with_fallback() -> dict[str, Any]:
+    """
+    2-Year Treasury source priority:
+      1) U.S. Treasury official Daily Treasury Par Yield Curve
+      2) FRED DGS2
+      3) None if both sources fail
+    """
+    primary = fetch_treasury_2y()
+    if primary.get("value") is not None:
+        return primary
+
+    print(
+        "Primary 2Y source failed. Falling back to FRED DGS2.",
+        file=sys.stderr,
+    )
+
+    fallback = fetch_fred_2y()
+    if fallback.get("value") is not None:
+        return fallback
+
+    print("Both official 2Y sources failed.", file=sys.stderr)
+
+    return {
+        "value": None,
+        "date": None,
+        "previous_value": None,
+        "previous_date": None,
+        "change_bp": None,
+        "source": (
+            "U.S. Treasury Daily Par Yield Curve / FRED DGS2 "
+            "(both unavailable)"
+        ),
+    }
 
 
 def fetch_macro() -> dict[str, Any]:
     result: dict[str, Any] = {}
 
-    # Actual 2Y Treasury yield from FRED DGS2.
-    two_y = fetch_fred_2y()
+    # Actual 2Y Treasury yield:
+    # U.S. Treasury official source first, FRED DGS2 as fallback.
+    two_y = fetch_2y_with_fallback()
     result["2Y Treasury"] = two_y["value"]
     result["2Y Treasury date"] = two_y["date"]
     result["2Y Treasury previous"] = two_y["previous_value"]
@@ -631,10 +821,11 @@ def build_economic_indicator_section(
     y2_prev = macro.get("2Y Treasury previous")
     y2_prev_date = macro.get("2Y Treasury previous date")
     y2_bp = macro.get("2Y Treasury change_bp")
+    y2_source = macro.get("2Y Treasury source") or "N/A"
 
     if y2 is None:
         lines.append("• 2Y Treasury: 데이터 수집 실패")
-        lines.append("• Source: FRED DGS2")
+        lines.append(f"• Source: {y2_source}")
     else:
         date_text = y2_date.isoformat() if isinstance(y2_date, dt.date) else "N/A"
         prev_date_text = (
@@ -652,7 +843,7 @@ def build_economic_indicator_section(
             else "• 직전 관측치: N/A"
         )
         lines.append(f"• 일간 변화: {change_text}")
-        lines.append("• Source: FRED DGS2 — 실제 2년 만기 국채수익률")
+        lines.append(f"• Source: {y2_source} — 실제 2년 만기 국채수익률")
         lines.append("• 해석: 2Y 하락은 일반적으로 성장주/SOXL에 우호적, 상승은 부담")
 
     return lines
