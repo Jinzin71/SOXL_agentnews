@@ -1466,6 +1466,11 @@ def build_kakao_report(report: str) -> str:
     return "\n".join(selected).strip()
 
 
+def utc_now() -> datetime:
+    """Return the current UTC datetime as a timezone-aware datetime."""
+    return datetime.now(timezone.utc)
+
+
 def main() -> int:
     print("SOXL daily report engine starting...")
     print("2Y source priority: U.S. Treasury XML -> FRED DGS2")
