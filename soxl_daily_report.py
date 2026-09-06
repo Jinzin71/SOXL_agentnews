@@ -448,7 +448,7 @@ def build_report(now_utc: dt.datetime) -> str:
     lines.append("")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("④ 기준 시나리오")
+    lines.append("④ 중립 시나리오")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"가능성(규칙 기반 참고치): {a['base']}%")
     lines.append("• SOXL은 방향을 유지하지만 금리·달러·반도체 강도가 서로 엇갈리는 상황")
