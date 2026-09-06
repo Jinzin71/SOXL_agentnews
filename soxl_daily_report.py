@@ -23,6 +23,8 @@ import math
 import os
 import re
 import sys
+import time
+import xml.etree.ElementTree as ETXML
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from dataclasses import dataclass
@@ -62,152 +64,14 @@ MACRO_TICKERS = {
 #
 # We deliberately do NOT use Yahoo ^IRX because ^IRX is a 13-week Treasury
 # bill yield, not the 2-year Treasury yield.
-TREASURY_RATES_URL = (
+# Official U.S. Treasury Daily Treasury Par Yield Curve XML feed.
+# This is more robust than scraping the HTML table because the Treasury
+# explicitly provides an XML endpoint for programmatic access.
+TREASURY_XML_BASE = (
     "https://home.treasury.gov/resource-center/data-chart-center/"
-    "interest-rates/TextView"
+    "interest-rates/pages/xml"
 )
 FRED_2Y_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
-
-# Fallback list only. The report prefers live Direxion holdings.
-FALLBACK_HOLDINGS = [
-    ("MU", 8.55),
-    ("AMD", 8.10),
-    ("NVDA", 6.82),
-    ("INTC", 6.34),
-    ("AVGO", 6.08),
-    ("AMAT", 5.78),
-    ("KLAC", 5.65),
-    ("MRVL", 5.23),
-    ("LRCX", 4.90),
-    ("TSM", 4.27),
-]
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 SOXL-cloud-report/1.0",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-}
-
-
-@dataclass
-class Holding:
-    ticker: str
-    name: str
-    weight: float
-
-
-@dataclass
-class EarningsEvent:
-    ticker: str
-    name: str
-    date: str
-    timing: str
-    eps_est: float | None
-    revenue_est: float | None
-    note: str
-
-
-def http_get(url: str, **kwargs) -> requests.Response:
-    kwargs.setdefault("headers", HEADERS)
-    kwargs.setdefault("timeout", 25)
-    r = requests.get(url, **kwargs)
-    r.raise_for_status()
-    return r
-
-
-def utc_now() -> dt.datetime:
-    return dt.datetime.now(UTC)
-
-
-def target_dates(now_utc: dt.datetime) -> tuple[dt.date, dt.date]:
-    """
-    Report date is the current Korea date (KST), while the next date is the
-    next U.S. stock-market trading day.
-
-    This is intentional: the daily report is delivered in Korea, so a report
-    generated on Sunday night / Monday morning KST should label the holiday
-    Monday (09/07) as "today" and Tuesday (09/08) as the next trading day.
-    """
-    today = now_utc.astimezone(KST).date()
-
-    # NYSE holiday approximation. Keep the known 2026 holidays explicit.
-    holidays = {
-        dt.date(2026, 1, 1), dt.date(2026, 1, 19), dt.date(2026, 2, 16),
-        dt.date(2026, 4, 3), dt.date(2026, 5, 25), dt.date(2026, 6, 19),
-        dt.date(2026, 7, 3), dt.date(2026, 9, 7), dt.date(2026, 11, 26),
-        dt.date(2026, 12, 25),
-    }
-
-    d = today + dt.timedelta(days=1)
-    while d.weekday() >= 5 or d in holidays:
-        d += dt.timedelta(days=1)
-
-    return today, d
-
-
-def fetch_agentnews_00z(target: dt.date) -> tuple[str | None, str]:
-    """Try the exact 00:00 UTC update. Never substitute another update time."""
-    url = f"{AGENTNEWS_BASE}/finance/updates/{target.isoformat()}-00/"
-    try:
-        r = http_get(url, headers={**HEADERS, "Accept": "text/markdown,text/html"})
-        text = BeautifulSoup(r.text, "html.parser").get_text("\n", strip=True)
-        return url, text
-    except Exception:
-        return None, (
-            f"EXACT 00:00 UTC AgentNews update unavailable for {target.isoformat()}. "
-            "No other AgentNews update time was substituted."
-        )
-
-
-def safe_history(ticker: str, period: str = "3mo") -> pd.DataFrame:
-    try:
-        df = yf.download(ticker, period=period, auto_adjust=False, progress=False, threads=False)
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        return df.dropna(how="all")
-    except Exception:
-        return pd.DataFrame()
-
-
-def last_close(ticker: str) -> float | None:
-    df = safe_history(ticker, "10d")
-    if df.empty or "Close" not in df:
-        return None
-    try:
-        return float(df["Close"].dropna().iloc[-1])
-    except Exception:
-        return None
-
-
-def technical_snapshot() -> dict[str, Any]:
-    df = safe_history(SOXL, "1y")
-    if df.empty:
-        return {}
-    c = df["Close"].dropna()
-    if len(c) < 30:
-        return {}
-    out: dict[str, Any] = {"close": float(c.iloc[-1])}
-    for n in (5, 20, 60, 120, 200):
-        if len(c) >= n:
-            out[f"ma{n}"] = float(c.rolling(n).mean().iloc[-1])
-    ret1 = c.pct_change().iloc[-1] * 100
-    ret5 = c.pct_change(5).iloc[-1] * 100
-    ret20 = c.pct_change(20).iloc[-1] * 100
-    out.update({"ret1": float(ret1), "ret5": float(ret5), "ret20": float(ret20)})
-    return out
-
-
-def treasury_yield_url(year: int | None = None) -> str:
-    """
-    Build the official U.S. Treasury Daily Treasury Par Yield Curve URL.
-    """
-    if year is None:
-        year = datetime.now(UTC).year
-
-    return (
-        f"{TREASURY_RATES_URL}"
-        f"?field_tdr_date_value={year}"
-        "&type=daily_treasury_yield_curve"
-    )
 
 
 def _empty_2y_result(source: str) -> dict[str, Any]:
@@ -242,133 +106,330 @@ def _build_2y_result(
     }
 
 
-def fetch_treasury_2y() -> dict[str, Any]:
+def _request_retry(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    attempts: int = 3,
+    timeout: int = 25,
+) -> requests.Response:
     """
-    Fetch the actual U.S. 2-Year Treasury constant-maturity yield from the
-    official U.S. Treasury Daily Treasury Par Yield Curve page.
+    Small retry wrapper for public-data endpoints.
 
-    The parser looks for the official Date / 2 Yr table columns. Both the
-    current and previous calendar year are checked to make the function
-    robust around year boundaries.
+    Treasury/FRED occasionally return transient 5xx/429 responses or
+    connection resets. We retry those rather than immediately declaring
+    the 2Y series unavailable.
     """
-    source = "U.S. Treasury Daily Par Yield Curve"
+    last_exc: Exception | None = None
 
-    try:
-        current_year = datetime.now(UTC).year
-        years_to_try = [current_year]
-        if current_year > 2000:
-            years_to_try.append(current_year - 1)
+    for attempt in range(1, attempts + 1):
+        try:
+            h = dict(HEADERS)
+            if headers:
+                h.update(headers)
 
-        frames: list[pd.DataFrame] = []
-
-        for year in years_to_try:
-            url = treasury_yield_url(year)
             r = requests.get(
                 url,
-                headers={
-                    **HEADERS,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                },
-                timeout=25,
+                headers=h,
+                params=params,
+                timeout=timeout,
             )
+
+            if r.status_code in (429, 500, 502, 503, 504):
+                raise requests.HTTPError(
+                    f"temporary HTTP {r.status_code}",
+                    response=r,
+                )
+
             r.raise_for_status()
+            return r
 
-            try:
-                tables = pd.read_html(io.StringIO(r.text))
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"Treasury yield table parsing failed for {year}: {exc}"
-                ) from exc
+        except Exception as exc:
+            last_exc = exc
+            if attempt < attempts:
+                time.sleep(1.5 * attempt)
 
-            for table in tables:
-                if table is None or table.empty:
-                    continue
+    raise RuntimeError(
+        f"request failed after {attempts} attempts: {last_exc}"
+    ) from last_exc
 
-                df = table.copy()
-                df.columns = [str(c).strip() for c in df.columns]
 
-                if "Date" in df.columns and "2 Yr" in df.columns:
-                    work = df[["Date", "2 Yr"]].copy()
-                    work["Date"] = pd.to_datetime(
-                        work["Date"], errors="coerce"
-                    )
-                    work["2 Yr"] = pd.to_numeric(
-                        work["2 Yr"], errors="coerce"
-                    )
-                    work = work.dropna(subset=["Date", "2 Yr"])
+def _xml_local_name(tag: str) -> str:
+    """Return an XML tag name without its namespace."""
+    return tag.rsplit("}", 1)[-1].strip().upper()
 
-                    if not work.empty:
-                        frames.append(work)
 
-        if not frames:
-            raise RuntimeError(
-                "Treasury Daily Par Yield Curve table with Date/2 Yr columns was not found."
-            )
+def _xml_entry_fields(entry: ETXML.Element) -> dict[str, str]:
+    """
+    Flatten one Treasury XML <entry> into a case-insensitive local-name map.
 
-        combined = (
-            pd.concat(frames, ignore_index=True)
-            .drop_duplicates(subset=["Date"])
-            .sort_values("Date")
+    Treasury's XML uses namespaces and nests values below content/properties.
+    We therefore avoid hard-coding namespace URIs.
+    """
+    fields: dict[str, str] = {}
+
+    for node in entry.iter():
+        if node is entry:
+            continue
+
+        text_value = (node.text or "").strip()
+        if not text_value:
+            continue
+
+        key = _xml_local_name(node.tag)
+        fields[key] = text_value
+
+    return fields
+
+
+def _parse_treasury_2y_xml(xml_text: str) -> pd.DataFrame:
+    """
+    Parse Treasury Daily Treasury Par Yield Curve XML.
+
+    The official feed documents the series as the Daily Treasury Par Yield
+    Curve and exposes the 2-Year constant-maturity yield. The parser is
+    intentionally tolerant of namespace/tag spelling changes.
+    """
+    try:
+        root = ETXML.fromstring(xml_text)
+    except ETXML.ParseError as exc:
+        raise RuntimeError(f"Treasury XML parse error: {exc}") from exc
+
+    rows: list[tuple[dt.date, float]] = []
+
+    for entry in root.iter():
+        if _xml_local_name(entry.tag) != "ENTRY":
+            continue
+
+        fields = _xml_entry_fields(entry)
+
+        date_raw = None
+        for key in ("NEW_DATE", "DATE", "TDR_DATE", "EFF_DATE"):
+            if fields.get(key):
+                date_raw = fields[key]
+                break
+
+        # Treasury has historically used BC_2YEAR for the 2Y par yield.
+        # Accept a few equivalent normalized spellings as protection against
+        # harmless feed naming changes.
+        value_raw = None
+        preferred_keys = (
+            "BC_2YEAR",
+            "BC_2YR",
+            "2YEAR",
+            "2YR",
+            "2_YEAR",
+            "2_YR",
+        )
+        for key in preferred_keys:
+            if fields.get(key):
+                value_raw = fields[key]
+                break
+
+        if value_raw is None:
+            for key, value in fields.items():
+                normalized = re.sub(r"[^A-Z0-9]", "", key)
+                if normalized in {"BC2YEAR", "BC2YR", "2YEAR", "2YR"}:
+                    value_raw = value
+                    break
+
+        if not date_raw or not value_raw:
+            continue
+
+        parsed_date = pd.to_datetime(date_raw, errors="coerce")
+        if pd.isna(parsed_date):
+            continue
+
+        # Treasury can represent unavailable observations as N/A.
+        if str(value_raw).strip().upper() in {"N/A", "NA", ".", ""}:
+            continue
+
+        numeric = pd.to_numeric(
+            str(value_raw).replace(",", "").strip(),
+            errors="coerce",
+        )
+        if pd.isna(numeric):
+            continue
+
+        rows.append((parsed_date.date(), float(numeric)))
+
+    if not rows:
+        raise RuntimeError(
+            "Treasury XML contained no usable Date/2-Year observations."
         )
 
-        if combined.empty:
-            raise RuntimeError(
-                "Treasury returned no usable 2-Year observations."
-            )
+    df = pd.DataFrame(rows, columns=["Date", "2 Yr"])
+    df = (
+        df.drop_duplicates(subset=["Date"])
+        .sort_values("Date")
+        .reset_index(drop=True)
+    )
 
-        latest = combined.iloc[-1]
-        previous = combined.iloc[-2] if len(combined) >= 2 else None
+    return df
 
-        latest_value = float(latest["2 Yr"])
-        latest_date = latest["Date"].date()
-        previous_value = (
-            float(previous["2 Yr"]) if previous is not None else None
-        )
-        previous_date = (
-            previous["Date"].date() if previous is not None else None
-        )
 
-        return _build_2y_result(
-            latest_value,
-            latest_date,
-            previous_value,
-            previous_date,
-            source,
+def _treasury_xml_url(year: int | None = None, month: str | None = None) -> str:
+    if year is not None:
+        return (
+            f"{TREASURY_XML_BASE}"
+            f"?data=daily_treasury_yield_curve"
+            f"&field_tdr_date_value={year}"
         )
 
-    except Exception as exc:
-        print(
-            f"Treasury 2Y fetch failed: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
+    if month is not None:
+        return (
+            f"{TREASURY_XML_BASE}"
+            f"?data=daily_treasury_yield_curve"
+            f"&field_tdr_date_value_month={month}"
         )
-        return _empty_2y_result(source)
+
+    raise ValueError("year or month must be supplied")
+
+
+def _fetch_treasury_xml_period(
+    *,
+    year: int | None = None,
+    month: str | None = None,
+) -> pd.DataFrame:
+    url = _treasury_xml_url(year=year, month=month)
+
+    r = _request_retry(
+        url,
+        headers={
+            "Accept": "application/xml,text/xml;q=0.9,*/*;q=0.8",
+        },
+    )
+
+    df = _parse_treasury_2y_xml(r.text)
+
+    print(
+        f"Treasury XML 2Y success: "
+        f"period={year if year is not None else month}, "
+        f"rows={len(df)}, http={r.status_code}"
+    )
+
+    return df
+
+
+def fetch_treasury_2y() -> dict[str, Any]:
+    """
+    Primary source: official U.S. Treasury XML feed.
+
+    Strategy:
+      1) Current year XML
+      2) Current month XML
+      3) Previous month XML
+      4) Previous year XML
+
+    This avoids the fragile pd.read_html() scraping used previously.
+    """
+    source = "U.S. Treasury Daily Par Yield Curve XML"
+
+    now = datetime.now(UTC)
+    current_year = now.year
+    current_month = now.strftime("%Y%m")
+
+    # The month fallbacks are particularly useful if Treasury's yearly feed
+    # is temporarily unavailable or its page is undergoing maintenance.
+    previous_month_date = (now.replace(day=1) - dt.timedelta(days=1))
+    previous_month = previous_month_date.strftime("%Y%m")
+
+    periods: list[tuple[str, int | None, str | None]] = [
+        ("current-year", current_year, None),
+        ("current-month", None, current_month),
+        ("previous-month", None, previous_month),
+        ("previous-year", current_year - 1, None),
+    ]
+
+    frames: list[pd.DataFrame] = []
+    errors: list[str] = []
+
+    for label, year, month in periods:
+        try:
+            df = _fetch_treasury_xml_period(year=year, month=month)
+            frames.append(df)
+
+            # Current year/month should normally contain the latest data.
+            # Once we have a non-empty recent period, still continue through
+            # the remaining fallbacks only if needed for previous observations.
+            if label == "current-year" and len(df) >= 2:
+                break
+            if label == "current-month" and len(df) >= 2:
+                break
+
+        except Exception as exc:
+            message = f"{label}: {type(exc).__name__}: {exc}"
+            errors.append(message)
+            print(f"Treasury XML 2Y failed — {message}", file=sys.stderr)
+
+    if not frames:
+        raise RuntimeError(
+            "All Treasury XML attempts failed: " + " | ".join(errors)
+        )
+
+    combined = (
+        pd.concat(frames, ignore_index=True)
+        .drop_duplicates(subset=["Date"])
+        .sort_values("Date")
+        .reset_index(drop=True)
+    )
+
+    if combined.empty:
+        raise RuntimeError("Treasury XML returned no usable 2Y observations.")
+
+    latest = combined.iloc[-1]
+    previous = combined.iloc[-2] if len(combined) >= 2 else None
+
+    latest_value = float(latest["2 Yr"])
+    latest_date = latest["Date"]
+    previous_value = (
+        float(previous["2 Yr"]) if previous is not None else None
+    )
+    previous_date = (
+        previous["Date"] if previous is not None else None
+    )
+
+    return _build_2y_result(
+        latest_value,
+        latest_date,
+        previous_value,
+        previous_date,
+        source,
+    )
 
 
 def fetch_fred_2y() -> dict[str, Any]:
     """
-    Fallback source: FRED DGS2, the U.S. 2-Year Treasury constant-maturity
-    yield. The CSV endpoint is used so no FRED API key is required.
+    Secondary official source: FRED DGS2.
+
+    DGS2 is the daily 2-Year constant-maturity Treasury yield.
+    No FRED API key is required for the public fredgraph CSV endpoint.
     """
     source = "FRED DGS2"
 
     try:
-        r = requests.get(
+        r = _request_retry(
             FRED_2Y_URL,
             headers={
-                **HEADERS,
                 "Accept": "text/csv,text/plain,*/*;q=0.8",
             },
-            timeout=25,
         )
-        r.raise_for_status()
 
         df = pd.read_csv(io.StringIO(r.text))
+
         if "DATE" not in df.columns or "DGS2" not in df.columns:
-            raise RuntimeError("FRED DGS2 columns not found.")
+            raise RuntimeError(
+                f"FRED DGS2 columns not found. columns={list(df.columns)}"
+            )
 
         df["DATE"] = pd.to_datetime(df["DATE"], errors="coerce")
         df["DGS2"] = pd.to_numeric(df["DGS2"], errors="coerce")
-        df = df.dropna(subset=["DATE", "DGS2"]).sort_values("DATE")
+        df = (
+            df.dropna(subset=["DATE", "DGS2"])
+            .sort_values("DATE")
+            .reset_index(drop=True)
+        )
 
         if df.empty:
             raise RuntimeError("FRED DGS2 returned no valid observations.")
@@ -378,11 +439,17 @@ def fetch_fred_2y() -> dict[str, Any]:
 
         latest_value = float(latest["DGS2"])
         latest_date = latest["DATE"].date()
+
         previous_value = (
             float(previous["DGS2"]) if previous is not None else None
         )
         previous_date = (
             previous["DATE"].date() if previous is not None else None
+        )
+
+        print(
+            f"FRED DGS2 success: date={latest_date}, "
+            f"value={latest_value:.3f}, rows={len(df)}"
         )
 
         return _build_2y_result(
@@ -404,16 +471,28 @@ def fetch_fred_2y() -> dict[str, Any]:
 def fetch_2y_with_fallback() -> dict[str, Any]:
     """
     2-Year Treasury source priority:
-      1) U.S. Treasury official Daily Treasury Par Yield Curve
+      1) U.S. Treasury official XML feed
       2) FRED DGS2
-      3) None if both sources fail
+      3) N/A
+
+    The previous implementation scraped the Treasury HTML table with
+    pd.read_html(). That was replaced because the official Treasury XML
+    endpoint is intended for programmatic access and is substantially less
+    sensitive to HTML/page-layout changes.
     """
-    primary = fetch_treasury_2y()
-    if primary.get("value") is not None:
-        return primary
+    try:
+        primary = fetch_treasury_2y()
+        if primary.get("value") is not None:
+            return primary
+    except Exception as exc:
+        print(
+            f"Primary Treasury XML 2Y source failed: "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
 
     print(
-        "Primary 2Y source failed. Falling back to FRED DGS2.",
+        "Falling back to FRED DGS2 for 2Y Treasury.",
         file=sys.stderr,
     )
 
@@ -421,7 +500,10 @@ def fetch_2y_with_fallback() -> dict[str, Any]:
     if fallback.get("value") is not None:
         return fallback
 
-    print("Both official 2Y sources failed.", file=sys.stderr)
+    print(
+        "Both official 2Y sources failed.",
+        file=sys.stderr,
+    )
 
     return {
         "value": None,
@@ -430,7 +512,7 @@ def fetch_2y_with_fallback() -> dict[str, Any]:
         "previous_date": None,
         "change_bp": None,
         "source": (
-            "U.S. Treasury Daily Par Yield Curve / FRED DGS2 "
+            "U.S. Treasury XML / FRED DGS2 "
             "(both unavailable)"
         ),
     }
@@ -1364,9 +1446,9 @@ def send_kakao(text: str) -> None:
 
 def build_kakao_report(report: str) -> str:
     """
-    전체 리포트에서 ①, ⑧, ⑨, ⑪ 항목만 추출한다.
+    전체 리포트에서 ①, ②, ⑧, ⑨ 항목만 추출한다.
     """
-    section_numbers = {"①", "⑧", "⑨", "⑪"}
+    section_numbers = {"①", "②", "⑧", "⑨"}
 
     lines = report.splitlines()
     selected = []
@@ -1385,6 +1467,8 @@ def build_kakao_report(report: str) -> str:
 
 
 def main() -> int:
+    print("SOXL daily report engine starting...")
+    print("2Y source priority: U.S. Treasury XML -> FRED DGS2")
     now_utc = utc_now()
     today, next_trade = target_dates(now_utc)
 
