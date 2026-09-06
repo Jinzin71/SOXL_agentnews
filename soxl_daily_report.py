@@ -420,16 +420,11 @@ def fetch_2y_with_fallback() -> dict[str, Any]:
       2) FRED DGS2
       3) None if both sources fail
     """
+
     primary = fetch_treasury_2y()
 
-if primary and primary.get("value") is not None:
-    return primary
-
-return {
-    "date": None,
-    "value": None,
-    "source": None,
-}
+    if primary and primary.get("value") is not None:
+        return primary
 
     print(
         "Primary 2Y source failed. Falling back to FRED DGS2.",
@@ -437,8 +432,15 @@ return {
     )
 
     fallback = fetch_fred_2y()
-    if fallback.get("value") is not None:
+
+    if fallback and fallback.get("value") is not None:
         return fallback
+
+    return {
+        "date": None,
+        "value": None,
+        "source": None,
+    }
 
     print("Both official 2Y sources failed.", file=sys.stderr)
 
