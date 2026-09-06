@@ -1066,31 +1066,32 @@ def build_kakao_report(report: str) -> str:
     return "\n".join(selected).strip()
     
     report = build_report(
-    soxl,
-    macro,
-    earnings,
-    agent_url=agent_url,
-    agent_text=agent_text,
-    today=today,
-    next_trade=next_trade,
-)
+        soxl,
+        macro,
+        earnings,
+        agent_url=agent_url,
+        agent_text=agent_text,
+        today=today,
+        next_trade=next_trade,
+    )
+
     Path("latest_soxl_report.txt").write_text(report, encoding="utf-8")
 
     errors = []
-    try:
-    send_telegram(report)
-    except Exception as e:
-    errors.append(f"Telegram: {e}")
 
     try:
-    kakao_report = build_kakao_report(report)
-    send_kakao(kakao_report)
+        send_telegram(report)
     except Exception as e:
-    errors.append(f"Kakao: {e}")
+        errors.append(f"Telegram: {e}")
+
+    try:
+        kakao_report = build_kakao_report(report)
+        send_kakao(kakao_report)
+    except Exception as e:
+        errors.append(f"Kakao: {e}")
 
     if errors:
         print("\n".join(errors), file=sys.stderr)
-        # Fail the workflow so GitHub shows a red run for diagnostics.
         return 1
 
     print(report)
