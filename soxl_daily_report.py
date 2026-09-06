@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import pandas as pd
 import json
 import math
 import os
@@ -67,7 +68,9 @@ TREASURY_RATES_URL = (
     "interest-rates/TextView"
 )
 FRED_2Y_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
-
+FRED_DGS2_CSV = (
+    "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
+)
 # Fallback list only. The report prefers live Direxion holdings.
 FALLBACK_HOLDINGS = [
     ("MU", 8.55),
@@ -242,106 +245,97 @@ def _build_2y_result(
     }
 
 
-def fetch_treasury_2y() -> dict[str, Any]:
+def fetch_treasury_2y():
     """
-    Fetch the actual U.S. 2-Year Treasury constant-maturity yield from the
-    official U.S. Treasury Daily Treasury Par Yield Curve page.
-
-    The parser looks for the official Date / 2 Yr table columns. Both the
-    current and previous calendar year are checked to make the function
-    robust around year boundaries.
+    Priority
+    1. U.S. Treasury XML
+    2. FRED DGS2
+    3. Yahoo Finance (^TWO)
     """
-    source = "U.S. Treasury Daily Par Yield Curve"
 
+    # ----------------------------------------------------
+    # 1) Treasury XML
+    # ----------------------------------------------------
     try:
-        current_year = datetime.now(UTC).year
-        years_to_try = [current_year]
-        if current_year > 2000:
-            years_to_try.append(current_year - 1)
+        r = http_get(TREASURY_XML_URL, timeout=20)
+        r.raise_for_status()
 
-        frames: list[pd.DataFrame] = []
+        root = ET.fromstring(r.content)
 
-        for year in years_to_try:
-            url = treasury_yield_url(year)
-            r = requests.get(
-                url,
-                headers={
-                    **HEADERS,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                },
-                timeout=25,
-            )
-            r.raise_for_status()
+        latest = None
 
-            try:
-                tables = pd.read_html(io.StringIO(r.text))
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"Treasury yield table parsing failed for {year}: {exc}"
-                ) from exc
+        for entry in root.findall(".//{http://www.w3.org/2005/Atom}entry"):
+            props = entry.find(".//{http://schemas.microsoft.com/ado/2007/08/dataservices/metadata}properties")
+            if props is None:
+                continue
 
-            for table in tables:
-                if table is None or table.empty:
-                    continue
+            date = props.find("{http://schemas.microsoft.com/ado/2007/08/dataservices}NEW_DATE")
+            y2 = props.find("{http://schemas.microsoft.com/ado/2007/08/dataservices}BC_2YEAR")
 
-                df = table.copy()
-                df.columns = [str(c).strip() for c in df.columns]
+            if date is None or y2 is None:
+                continue
 
-                if "Date" in df.columns and "2 Yr" in df.columns:
-                    work = df[["Date", "2 Yr"]].copy()
-                    work["Date"] = pd.to_datetime(
-                        work["Date"], errors="coerce"
-                    )
-                    work["2 Yr"] = pd.to_numeric(
-                        work["2 Yr"], errors="coerce"
-                    )
-                    work = work.dropna(subset=["Date", "2 Yr"])
+            if not y2.text:
+                continue
 
-                    if not work.empty:
-                        frames.append(work)
-
-        if not frames:
-            raise RuntimeError(
-                "Treasury Daily Par Yield Curve table with Date/2 Yr columns was not found."
+            latest = (
+                pd.to_datetime(date.text).date(),
+                float(y2.text)
             )
 
-        combined = (
-            pd.concat(frames, ignore_index=True)
-            .drop_duplicates(subset=["Date"])
-            .sort_values("Date")
-        )
+        if latest:
+            print("2Y source: Treasury XML")
+            return latest
 
-        if combined.empty:
-            raise RuntimeError(
-                "Treasury returned no usable 2-Year observations."
+    except Exception as e:
+        print("Treasury XML failed:", e)
+
+    # ----------------------------------------------------
+    # 2) FRED
+    # ----------------------------------------------------
+    try:
+        r = http_get(FRED_DGS2_CSV, timeout=20)
+        r.raise_for_status()
+
+        df = pd.read_csv(io.StringIO(r.text))
+
+        df = df[df["DGS2"] != "."]
+
+        if not df.empty:
+            last = df.iloc[-1]
+
+            print("2Y source: FRED")
+
+            return (
+                pd.to_datetime(last["DATE"]).date(),
+                float(last["DGS2"])
             )
 
-        latest = combined.iloc[-1]
-        previous = combined.iloc[-2] if len(combined) >= 2 else None
+    except Exception as e:
+        print("FRED failed:", e)
 
-        latest_value = float(latest["2 Yr"])
-        latest_date = latest["Date"].date()
-        previous_value = (
-            float(previous["2 Yr"]) if previous is not None else None
-        )
-        previous_date = (
-            previous["Date"].date() if previous is not None else None
-        )
+    # ----------------------------------------------------
+    # 3) Yahoo
+    # ----------------------------------------------------
+    try:
+        y = yf.Ticker("^TWO")
 
-        return _build_2y_result(
-            latest_value,
-            latest_date,
-            previous_value,
-            previous_date,
-            source,
-        )
+        hist = y.history(period="10d")
 
-    except Exception as exc:
-        print(
-            f"Treasury 2Y fetch failed: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        return _empty_2y_result(source)
+        if not hist.empty:
+            value = float(hist["Close"].iloc[-1])
+            date = hist.index[-1].date()
+
+            print("2Y source: Yahoo")
+
+            return date, value
+
+    except Exception as e:
+        print("Yahoo failed:", e)
+
+    print("2Y yield unavailable.")
+
+    return None
 
 
 def fetch_fred_2y() -> dict[str, Any]:
