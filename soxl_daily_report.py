@@ -1315,7 +1315,7 @@ def refresh_kakao_access_token() -> str:
 
 def send_kakao(text: str) -> None:
     access = refresh_kakao_access_token()
-    compact = text[:1850]  # Leave room for template/title and Kakao constraints.
+    compact = text[:400]  # Kakao "나에게 보내기" truncates/fails past ~400 chars.
     template = {
         "object_type": "text",
         "text": compact,
@@ -1333,26 +1333,72 @@ def send_kakao(text: str) -> None:
     r.raise_for_status()
 
 
-def build_kakao_report(report: str) -> str:
+def build_kakao_summary(
+    soxl: dict[str, Any],
+    macro: dict[str, Any],
+    earnings: list[EarningsEvent],
+    today: dt.date,
+    next_trade: dt.date,
+    max_len: int = 400,
+) -> str:
     """
-    전체 리포트에서 ①, ⑧, ⑨, ⑪ 항목만 추출한다.
+    카카오톡 '나에게 보내기'는 400자를 넘기면 잘리거나 전송이 실패한다.
+    그래서 텔레그램용 전체 리포트를 그대로 잘라 보내는 대신, 핵심 수치만
+    새로 골라 기사(스트레이트 뉴스) 문체로 압축한다. 항상 max_len 이내를
+    반환하며, 예외적으로 넘칠 경우에도 마지막에 한 번 더 안전하게 자른다.
     """
-    section_numbers = {"①", "⑧", "⑨", "⑪"}
+    a = scenario_analysis(soxl, macro, earnings)
 
-    lines = report.splitlines()
-    selected = []
-    current_section = None
+    close = soxl.get("close")
+    ret1 = soxl.get("ret_1d")
+    ret5 = soxl.get("ret_5d")
 
-    for line in lines:
-        m = re.match(r"^([①②③④⑤⑥⑦⑧⑨⑩⑪])\s", line)
+    y2 = macro.get("2Y Treasury")
+    y10 = macro.get("10Y Treasury")
+    vix = macro.get("VIX")
+    dxy = macro.get("DXY")
+    oil = macro.get("Oil")
 
-        if m:
-            current_section = m.group(1)
+    probs = a.get("probabilities") or (None, None, None)
+    checklist = a.get("checklist") or []
 
-        if current_section in section_numbers:
-            selected.append(line)
+    dir_word = {"positive": "상방", "negative": "하방", "neutral": "중립"}
+    top_factors = ", ".join(
+        f"{f['name']}({dir_word.get(f['direction'], '중립')})" for f in checklist[:3]
+    ) or "확인된 주요 변수 없음"
 
-    return "\n".join(selected).strip()
+    headline = (
+        f"[SOXL 데일리] {today:%m/%d} 종가 ${num(close)}"
+        f"({signed(ret1)}%, 5일{signed(ret5)}%). "
+    )
+    state = (
+        f"시장상태 {a.get('regime', 'N/A')}(점수{signed(a.get('score'))}) "
+        f"— 강세{probs[0]}·기준{probs[1]}·약세{probs[2]}%. "
+    )
+    factor_line = f"핵심변수: {top_factors}. "
+    macro_line = (
+        f"2Y {pct(y2)}·10Y {pct(y10)}·VIX {num(vix, 1)}"
+        f"·DXY {num(dxy, 1)}·유가 {num(oil, 1)}. "
+    )
+    thesis_line = (
+        f"강세근거: {a.get('bull_support', 'N/A')} / "
+        f"약세압력: {a.get('bear_pressure', 'N/A')}. "
+    )
+
+    target_dates = {today.isoformat(), next_trade.isoformat()}
+    upcoming = [e for e in earnings if e.date in target_dates]
+    if upcoming:
+        tickers = ", ".join(dict.fromkeys(e.ticker for e in upcoming[:3]))
+        earnings_line = f"실적 주의: {tickers}."
+    else:
+        earnings_line = ""
+
+    text = (headline + state + factor_line + macro_line + thesis_line + earnings_line).strip()
+
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+
+    return text
 
 
 def main() -> int:
@@ -1406,8 +1452,8 @@ def main() -> int:
         errors.append(f"Telegram: {type(e).__name__}: {e}")
 
     try:
-        print("Building Kakao report...")
-        kakao_report = build_kakao_report(report)
+        print("Building Kakao summary...")
+        kakao_report = build_kakao_summary(soxl, macro, earnings, today, next_trade)
         if not kakao_report:
             raise RuntimeError("Kakao report is empty.")
         print(f"Kakao report length: {len(kakao_report)} characters")
