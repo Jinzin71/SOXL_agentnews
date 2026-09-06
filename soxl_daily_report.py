@@ -498,7 +498,7 @@ def build_report(now_utc: dt.datetime) -> str:
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append("• 시장가격/기술지표: Yahoo Finance 데이터")
     lines.append("• 구성종목: Direxion SOXL 페이지 우선 확인")
-    lines.append("• 뉴스: AgentNews의 해당 날짜 00:00 UTC 페이지 존재 여부만 확인하며, 영어 원문은 메시지에 그대로 넣지 않음")
+    lines.append("• 뉴스: AgentNews")
     if agent_url:
         lines.append(f"• 뉴스 원문 확인: {agent_url}")
     lines.append("• 위 확률은 규칙 기반 정보용 추정치이며 투자판단 신호가 아닙니다.")
