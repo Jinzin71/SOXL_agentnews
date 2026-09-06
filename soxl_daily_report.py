@@ -45,6 +45,8 @@ DIREXION_URL = "https://www.direxion.com/product/daily-semiconductor-bull-bear-3
 TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
 KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
 KAKAO_SEND_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
+# "나에게 보내기" 기본(텍스트) 템플릿의 text 필드 글자수 한도.
+KAKAO_TEXT_LIMIT = 400
 
 SOXL = "SOXL"
 MACRO_TICKERS = {
@@ -1315,7 +1317,10 @@ def refresh_kakao_access_token() -> str:
 
 def send_kakao(text: str) -> None:
     access = refresh_kakao_access_token()
-    compact = text[:400]  # Kakao "나에게 보내기" truncates/fails past ~400 chars.
+    # build_kakao_report() already fits the text inside KAKAO_TEXT_LIMIT, but
+    # this hard cap stays as a last-resort safety net so a send can never
+    # fail (or get silently truncated by Kakao) from an oversized payload.
+    compact = text[:KAKAO_TEXT_LIMIT]
     template = {
         "object_type": "text",
         "text": compact,
@@ -1333,72 +1338,154 @@ def send_kakao(text: str) -> None:
     r.raise_for_status()
 
 
-def build_kakao_summary(
+def _shorten(text: str, max_len: int) -> str:
+    """Hard-cap a single line so one long fact can't blow the whole budget."""
+    text = text.strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max(max_len - 1, 0)].rstrip() + "…"
+
+
+def _fit_section_lines(header: str, items: list[str], budget: int) -> str:
+    """
+    Fit as many WHOLE item lines as possible under `budget` characters
+    (header included). Items are never cut mid-line; anything left over
+    is dropped and replaced with a short "…외 N건" marker so the omission
+    is visible instead of silently disappearing.
+    """
+    lines = [header]
+    used = len(header)
+    dropped = 0
+
+    for item in items:
+        cost = len(item) + 1  # +1 for the newline placed before it
+        if used + cost <= budget:
+            lines.append(item)
+            used += cost
+        else:
+            dropped += 1
+
+    if dropped:
+        marker = f"…외 {dropped}건"
+        if used + len(marker) + 1 <= budget:
+            lines.append(marker)
+
+    return "\n".join(lines)
+
+
+def _distribute_budget(lengths: list[int], total_budget: int) -> list[int]:
+    """
+    Water-filling allocation across sections: a section already shorter
+    than an equal share keeps its full natural length, and whatever is
+    left over is split evenly among the remaining (longer) sections. This
+    is what stops one verbose section (e.g. triggers) from crowding every
+    other section out of a fixed-size message.
+    """
+    n = len(lengths)
+    allocation = [0] * n
+    remaining_idx = list(range(n))
+    remaining_budget = total_budget
+
+    while remaining_idx:
+        share = remaining_budget // len(remaining_idx)
+        settled = [i for i in remaining_idx if lengths[i] <= share]
+        if not settled:
+            for i in remaining_idx:
+                allocation[i] = share
+            break
+        for i in settled:
+            allocation[i] = lengths[i]
+            remaining_budget -= lengths[i]
+            remaining_idx.remove(i)
+
+    return allocation
+
+
+def build_kakao_report(
     soxl: dict[str, Any],
     macro: dict[str, Any],
     earnings: list[EarningsEvent],
+    analysis: dict[str, Any],
+    agent_text: str | None,
     today: dt.date,
     next_trade: dt.date,
-    max_len: int = 400,
+    limit: int = KAKAO_TEXT_LIMIT,
 ) -> str:
     """
-    카카오톡 '나에게 보내기'는 400자를 넘기면 잘리거나 전송이 실패한다.
-    그래서 텔레그램용 전체 리포트를 그대로 잘라 보내는 대신, 핵심 수치만
-    새로 골라 기사(스트레이트 뉴스) 문체로 압축한다. 항상 max_len 이내를
-    반환하며, 예외적으로 넘칠 경우에도 마지막에 한 번 더 안전하게 자른다.
+    카카오톡 '나에게 보내기'는 text 필드 글자수 한도가 {limit}자다. 전체
+    리포트(①~⑪)를 그대로 잘라 보내면 앞부분(①, 일부 ⑧)만 남고 실적/
+    경제지표는 통째로 잘려나가므로, 시장상황/트리거/실적/경제지표 네
+    항목을 각각 원본 데이터에서 새로 압축해 만들고 항목별로 공간을
+    배분해서, 어느 한 항목도 나머지를 밀어내지 않고 네 항목 모두
+    메시지에 포함되도록 한다. 그래도 넘칠 경우를 대비해 마지막에
+    {limit}자를 넘지 않도록 한 번 더 강제로 자른다.
     """
-    a = scenario_analysis(soxl, macro, earnings)
+    a = analysis
 
-    close = soxl.get("close")
-    ret1 = soxl.get("ret_1d")
-    ret5 = soxl.get("ret_5d")
+    market_items = [
+        _shorten(
+            f"SOXL {num(soxl.get('close'))} | 1일 {pct(soxl.get('ret_1d'))} · "
+            f"5일 {pct(soxl.get('ret_5d'))}",
+            70,
+        ),
+        _shorten(f"{a['regime']} (점수 {a['score']:+.1f})", 70),
+    ]
 
-    y2 = macro.get("2Y Treasury")
-    y10 = macro.get("10Y Treasury")
-    vix = macro.get("VIX")
-    dxy = macro.get("DXY")
-    oil = macro.get("Oil")
+    trigger_items = []
+    if a.get("bull_trigger"):
+        trigger_items.append(_shorten(f"🟢 강세전환: {a['bull_trigger'][0]}", 80))
+    if a.get("bear_trigger"):
+        trigger_items.append(_shorten(f"🔴 약세전환: {a['bear_trigger'][0]}", 80))
+    if not trigger_items:
+        trigger_items.append("뚜렷한 트리거 없음")
 
-    probs = a.get("probabilities") or (None, None, None)
-    checklist = a.get("checklist") or []
+    earnings_items = []
+    for e in earnings[:4]:
+        try:
+            date_label = dt.date.fromisoformat(e.date).strftime("%m/%d")
+        except ValueError:
+            date_label = e.date
+        eps = f" EPS {e.eps_est:.2f}" if e.eps_est is not None else ""
+        earnings_items.append(_shorten(f"{e.ticker} {date_label}{eps}", 60))
+    if not earnings_items:
+        earnings_items.append("예정된 실적 이벤트 없음")
 
-    dir_word = {"positive": "상방", "negative": "하방", "neutral": "중립"}
-    top_factors = ", ".join(
-        f"{f['name']}({dir_word.get(f['direction'], '중립')})" for f in checklist[:3]
-    ) or "확인된 주요 변수 없음"
+    econ_items = []
+    if today == dt.date(2026, 9, 7):
+        econ_items.append("오늘(휴장): 미국 노동절")
+    next_events = _economic_event_lines(agent_text or "", next_trade)[:2]
+    if next_events:
+        econ_items.append(f"다음거래일({next_trade.strftime('%m/%d')}):")
+        for item in next_events:
+            event = _shorten(item.get("event") or "", 45)
+            consensus = item.get("consensus") or "N/A"
+            econ_items.append(_shorten(f"· {event} (예상 {consensus})", 70))
+    if not econ_items:
+        econ_items.append("예정된 주요 지표 없음")
 
-    headline = (
-        f"[SOXL 데일리] {today:%m/%d} 종가 ${num(close)}"
-        f"({signed(ret1)}%, 5일{signed(ret5)}%). "
-    )
-    state = (
-        f"시장상태 {a.get('regime', 'N/A')}(점수{signed(a.get('score'))}) "
-        f"— 강세{probs[0]}·기준{probs[1]}·약세{probs[2]}%. "
-    )
-    factor_line = f"핵심변수: {top_factors}. "
-    macro_line = (
-        f"2Y {pct(y2)}·10Y {pct(y10)}·VIX {num(vix, 1)}"
-        f"·DXY {num(dxy, 1)}·유가 {num(oil, 1)}. "
-    )
-    thesis_line = (
-        f"강세근거: {a.get('bull_support', 'N/A')} / "
-        f"약세압력: {a.get('bear_pressure', 'N/A')}. "
-    )
+    sections = [
+        ("[시장]", market_items),
+        ("[트리거]", trigger_items),
+        ("[실적]", earnings_items),
+        ("[경제지표]", econ_items),
+    ]
 
-    target_dates = {today.isoformat(), next_trade.isoformat()}
-    upcoming = [e for e in earnings if e.date in target_dates]
-    if upcoming:
-        tickers = ", ".join(dict.fromkeys(e.ticker for e in upcoming[:3]))
-        earnings_line = f"실적 주의: {tickers}."
-    else:
-        earnings_line = ""
+    blocks = ["\n".join([header, *items]) for header, items in sections]
 
-    text = (headline + state + factor_line + macro_line + thesis_line + earnings_line).strip()
+    sep_len = len(blocks) - 1  # "\n" joining the four section blocks
+    budget = max(limit - sep_len, 0)
+    lengths = [len(b) for b in blocks]
 
-    if len(text) > max_len:
-        text = text[: max_len - 1].rstrip() + "…"
+    if sum(lengths) <= budget:
+        return "\n".join(blocks)[:limit]
 
-    return text
+    allocation = _distribute_budget(lengths, budget)
+    fitted = [
+        _fit_section_lines(header, items, alloc)
+        for (header, items), alloc in zip(sections, allocation)
+    ]
+
+    return "\n".join(fitted)[:limit]
 
 
 def main() -> int:
@@ -1438,6 +1525,10 @@ def main() -> int:
         today=today,
         next_trade=next_trade,
     )
+    # build_report() derives the same analysis internally; recomputing it
+    # here is cheap (pure function, no I/O) and lets the compact Kakao
+    # summary pull from it without re-parsing the fully formatted report.
+    analysis = scenario_analysis(soxl, macro, earnings)
 
     Path("latest_soxl_report.txt").write_text(report, encoding="utf-8")
     print("Report saved: latest_soxl_report.txt")
@@ -1452,11 +1543,19 @@ def main() -> int:
         errors.append(f"Telegram: {type(e).__name__}: {e}")
 
     try:
-        print("Building Kakao summary...")
-        kakao_report = build_kakao_summary(soxl, macro, earnings, today, next_trade)
+        print("Building Kakao report...")
+        kakao_report = build_kakao_report(
+            soxl,
+            macro,
+            earnings,
+            analysis,
+            agent_text,
+            today,
+            next_trade,
+        )
         if not kakao_report:
             raise RuntimeError("Kakao report is empty.")
-        print(f"Kakao report length: {len(kakao_report)} characters")
+        print(f"Kakao report length: {len(kakao_report)}/{KAKAO_TEXT_LIMIT} characters")
         print("Sending KakaoTalk...")
         send_kakao(kakao_report)
         print("KakaoTalk send completed.")
