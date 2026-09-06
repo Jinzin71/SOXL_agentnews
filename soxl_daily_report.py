@@ -71,6 +71,11 @@ FRED_2Y_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
 FRED_DGS2_CSV = (
     "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
 )
+
+TREASURY_XML_URL = (
+    "https://home.treasury.gov/resource-center/"
+    "data-chart-center/interest-rates/pages/xml"
+)
 # Fallback list only. The report prefers live Direxion holdings.
 FALLBACK_HOLDINGS = [
     ("MU", 8.55),
@@ -285,7 +290,11 @@ def fetch_treasury_2y():
 
         if latest:
             print("2Y source: Treasury XML")
-            return latest
+            return {
+    "date": latest_date,
+    "value": latest_value,
+    "source": "Treasury XML",
+}
 
     except Exception as e:
         print("Treasury XML failed:", e)
@@ -306,10 +315,11 @@ def fetch_treasury_2y():
 
             print("2Y source: FRED")
 
-            return (
-                pd.to_datetime(last["DATE"]).date(),
-                float(last["DGS2"])
-            )
+            return {
+    "date": date,
+    "value": value,
+    "source": "FRED",
+}
 
     except Exception as e:
         print("FRED failed:", e)
@@ -328,14 +338,22 @@ def fetch_treasury_2y():
 
             print("2Y source: Yahoo")
 
-            return date, value
+            return {
+    "date": date,
+    "value": value,
+    "source": "Yahoo",
+}
 
     except Exception as e:
         print("Yahoo failed:", e)
 
     print("2Y yield unavailable.")
 
-    return None
+    return {
+    "date": None,
+    "value": None,
+    "source": None,
+}
 
 
 def fetch_fred_2y() -> dict[str, Any]:
@@ -403,8 +421,15 @@ def fetch_2y_with_fallback() -> dict[str, Any]:
       3) None if both sources fail
     """
     primary = fetch_treasury_2y()
-    if primary.get("value") is not None:
-        return primary
+
+if primary and primary.get("value") is not None:
+    return primary
+
+return {
+    "date": None,
+    "value": None,
+    "source": None,
+}
 
     print(
         "Primary 2Y source failed. Falling back to FRED DGS2.",
