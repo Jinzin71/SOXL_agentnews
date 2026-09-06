@@ -22,6 +22,7 @@ import math
 import os
 import re
 import sys
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
