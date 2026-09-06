@@ -972,14 +972,45 @@ def build_report(
 def send_telegram(text: str) -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
     if not token or not chat_id:
-        raise RuntimeError("Telegram secrets are missing.")
+        raise RuntimeError(
+            "Telegram secrets are missing: "
+            "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
+        )
+
     url = TELEGRAM_URL.format(token=token)
-    # Telegram max message length ~4096; split safely.
-    chunks = [text[i:i+3900] for i in range(0, len(text), 3900)]
-    for chunk in chunks:
-        r = requests.post(url, json={"chat_id": chat_id, "text": chunk}, timeout=25)
+
+    # Telegram max message length is about 4096 characters.
+    chunks = [text[i:i + 3900] for i in range(0, len(text), 3900)]
+
+    for index, chunk in enumerate(chunks, 1):
+        r = requests.post(
+            url,
+            json={
+                "chat_id": chat_id,
+                "text": chunk,
+            },
+            timeout=25,
+        )
+
+        print(f"Telegram HTTP {r.status_code}: {r.text[:1000]}")
         r.raise_for_status()
+
+        try:
+            result = r.json()
+        except ValueError as e:
+            raise RuntimeError(
+                f"Telegram returned non-JSON response: {r.text[:1000]}"
+            ) from e
+
+        if not result.get("ok"):
+            raise RuntimeError(f"Telegram API error: {result}")
+
+        print(
+            f"Telegram chunk {index}/{len(chunks)} accepted "
+            f"(message_id={result.get('result', {}).get('message_id')})."
+        )
 
 
 def refresh_kakao_access_token() -> str:
@@ -998,7 +1029,8 @@ def refresh_kakao_access_token() -> str:
 
 def send_kakao(text: str) -> None:
     access = refresh_kakao_access_token()
-    compact = text[:1850]  # Leave room for template/title and Kakao constraints.
+
+    compact = text[:1850]
     template = {
         "object_type": "text",
         "text": compact,
@@ -1007,28 +1039,91 @@ def send_kakao(text: str) -> None:
             "mobile_web_url": "https://agentnews.md/finance",
         },
     }
+
     r = requests.post(
         KAKAO_SEND_URL,
-        headers={"Authorization": f"Bearer {access}"},
-        data={"template_object": json.dumps(template, ensure_ascii=False)},
+        headers={
+            "Authorization": f"Bearer {access}",
+        },
+        data={
+            "template_object": json.dumps(
+                template,
+                ensure_ascii=False,
+            ),
+        },
         timeout=25,
     )
+
+    print(f"Kakao HTTP {r.status_code}: {r.text[:1000]}")
     r.raise_for_status()
+
+    try:
+        result = r.json()
+    except ValueError as e:
+        raise RuntimeError(
+            f"Kakao returned non-JSON response: {r.text[:1000]}"
+        ) from e
+
+    print(f"Kakao API result: {result}")
+
+    # Kakao memo send API returns {"result_code": 0} on success.
+    if result.get("result_code") != 0:
+        raise RuntimeError(f"Kakao API error: {result}")
+
+    print("Kakao API accepted the message (result_code=0).")
+
+
+def build_kakao_report(report: str) -> str:
+    """
+    전체 리포트에서 ①, ⑧, ⑨, ⑪ 항목만 추출한다.
+    """
+    section_numbers = {"①", "⑧", "⑨", "⑪"}
+
+    lines = report.splitlines()
+    selected = []
+    current_section = None
+
+    for line in lines:
+        m = re.match(r"^([①②③④⑤⑥⑦⑧⑨⑩⑪])\s", line)
+
+        if m:
+            current_section = m.group(1)
+
+        if current_section in section_numbers:
+            selected.append(line)
+
+    return "\n".join(selected).strip()
 
 
 def main() -> int:
     now_utc = utc_now()
     today, next_trade = target_dates(now_utc)
 
+    print(f"Target date: {today.isoformat()}")
+    print(f"Next US trading day: {next_trade.isoformat()}")
+
     # Fetch every input used by the adaptive report engine.
     agent_url, agent_text = fetch_agentnews_00z(today)
     soxl = technical_snapshot()
     macro = fetch_macro()
 
+    if not soxl:
+        raise RuntimeError("SOXL technical data could not be loaded.")
+
     # Convert SOXL technical snapshot into the names used by the report engine.
-    soxl["ma20_dist"] = relative_position(soxl.get("close"), soxl.get("ma20"))
-    soxl["ma60_dist"] = relative_position(soxl.get("close"), soxl.get("ma60"))
-    soxl["ma200_dist"] = relative_position(soxl.get("close"), soxl.get("ma200"))
+    soxl["ma20_dist"] = relative_position(
+        soxl.get("close"),
+        soxl.get("ma20")
+    )
+    soxl["ma60_dist"] = relative_position(
+        soxl.get("close"),
+        soxl.get("ma60")
+    )
+    soxl["ma200_dist"] = relative_position(
+        soxl.get("close"),
+        soxl.get("ma200")
+    )
+
     soxl["ret_1d"] = soxl.get("ret1")
     soxl["ret_5d"] = soxl.get("ret5")
     soxl["ret_20d"] = soxl.get("ret20")
@@ -1039,32 +1134,13 @@ def main() -> int:
     macro["Nasdaq 100"] = macro.get("Nasdaq")
 
     holdings = parse_holdings_from_direxion()
-    earnings = earnings_scan(holdings, today, next_trade)
+    earnings = earnings_scan(
+        holdings,
+        today,
+        next_trade
+    )
 
-def build_kakao_report(report: str) -> str:
-    """
-    전체 리포트에서 ①, ⑧, ⑨, ⑪ 항목만 추출한다.
-    """
-
-    section_numbers = {"①", "⑧", "⑨", "⑪"}
-
-    lines = report.splitlines()
-
-    selected = []
-    current_section = None
-
-    for line in lines:
-        # 섹션 시작 탐지
-        m = re.match(r"^([①②③④⑤⑥⑦⑧⑨⑩⑪])\s", line)
-
-        if m:
-            current_section = m.group(1)
-
-        if current_section in section_numbers:
-            selected.append(line)
-
-    return "\n".join(selected).strip()
-    
+    # Build final report.
     report = build_report(
         soxl,
         macro,
@@ -1075,25 +1151,43 @@ def build_kakao_report(report: str) -> str:
         next_trade=next_trade,
     )
 
-    Path("latest_soxl_report.txt").write_text(report, encoding="utf-8")
+    # Save report.
+    Path("latest_soxl_report.txt").write_text(
+        report,
+        encoding="utf-8"
+    )
+    print("Report saved: latest_soxl_report.txt")
 
     errors = []
 
+    # Telegram
     try:
+        print("Sending Telegram...")
         send_telegram(report)
+        print("Telegram send completed.")
     except Exception as e:
-        errors.append(f"Telegram: {e}")
+        errors.append(f"Telegram: {type(e).__name__}: {e}")
 
+    # KakaoTalk
     try:
+        print("Building Kakao report...")
         kakao_report = build_kakao_report(report)
+
+        if not kakao_report:
+            raise RuntimeError("Kakao report is empty.")
+
+        print(f"Kakao report length: {len(kakao_report)} characters")
+        print("Sending KakaoTalk...")
         send_kakao(kakao_report)
+        print("KakaoTalk send completed.")
     except Exception as e:
-        errors.append(f"Kakao: {e}")
+        errors.append(f"Kakao: {type(e).__name__}: {e}")
 
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
 
+    print("All notifications sent successfully.")
     print(report)
     return 0
 
