@@ -3,13 +3,26 @@ name: SOXL Daily Scenario Report
 on:
   workflow_dispatch:
   schedule:
-    # GitHub Actions cron is UTC. 01:00 UTC = 10:00 KST.
-    - cron: "0 1 * * *"
+    # GitHub Actions cron is UTC and is NOT guaranteed to fire at the exact
+    # minute (it can slip by several minutes under load). We start at
+    # 00:30 UTC (~09:30 KST) so soxl_daily_report.py has room to retry the
+    # AgentNews 00:00 UTC page if it isn't published yet -- the script
+    # retries on its own, on a fixed interval, up to 01:30 UTC (see
+    # AGENTNEWS_RETRY_DEADLINE_UTC in soxl_daily_report.py) before giving
+    # up and sending the report without that section.
+    #
+    # This cron start time, the retry deadline in the script, and the
+    # timeout-minutes below are coupled -- keep them in sync if you change
+    # any one of them.
+    - cron: "30 0 * * *"
 
 jobs:
   report:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Generous enough to cover the AgentNews retry window (up to ~60 min,
+    # 00:30-01:30 UTC) plus the rest of the pipeline and GitHub Actions'
+    # own scheduling jitter.
+    timeout-minutes: 75
     permissions:
       contents: read
 
