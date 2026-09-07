@@ -44,10 +44,21 @@ UTC = dt.timezone.utc
 AGENTNEWS_BASE = "https://agentnews.md"
 
 # AgentNews's 00:00 UTC digest is not always published the instant the
-# workflow starts. These two constants define the retry window and MUST
-# stay in sync with the workflow YAML: the cron start time (00:30 UTC) and
-# the job's timeout-minutes (75) both assume a deadline of 01:30 UTC here.
-AGENTNEWS_RETRY_DEADLINE_UTC = (1, 30)   # (hour, minute), 24h, UTC
+# workflow starts. These constants define the retry window and MUST stay
+# in sync with the workflow YAML: the cron start time (00:30 UTC) and the
+# job's timeout-minutes (75) both assume a deadline of 01:30 UTC here.
+#
+# Weekday vs weekend get different deadlines based on the actual archive
+# at agentnews.md/finance/archive/: over the last ~80 days, weekdays had
+# the 00:00 UTC page essentially every time (published ~15-20 min after
+# midnight UTC in the samples checked), while weekends had NO update at
+# all roughly 80% of the time -- and on the rare weekend day something
+# did appear, there was no discernible pattern to when. Retrying for the
+# full hour on a weekend would mostly just burn Actions minutes for
+# nothing, so weekends get a short grace period instead of either the
+# full window or no retry at all.
+AGENTNEWS_RETRY_DEADLINE_UTC = (1, 30)           # weekday deadline (hour, minute) UTC
+AGENTNEWS_WEEKEND_RETRY_DEADLINE_UTC = (0, 45)   # weekend deadline -- much shorter
 AGENTNEWS_RETRY_INTERVAL_SECONDS = 300   # wait 5 minutes between retries
 DIREXION_URL = "https://www.direxion.com/product/daily-semiconductor-bull-bear-3x-etfs"
 TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
@@ -1688,6 +1699,15 @@ def main() -> int:
         second=0,
         microsecond=0,
     )
+    # See AGENTNEWS_WEEKEND_RETRY_DEADLINE_UTC above for why weekends get a
+    # much shorter retry window instead of the full weekday hour.
+    if today.weekday() >= 5:  # Saturday=5, Sunday=6
+        agentnews_deadline = now_utc.replace(
+            hour=AGENTNEWS_WEEKEND_RETRY_DEADLINE_UTC[0],
+            minute=AGENTNEWS_WEEKEND_RETRY_DEADLINE_UTC[1],
+            second=0,
+            microsecond=0,
+        )
     # If the job is somehow already past the deadline clock time when it
     # starts (e.g. a manual workflow_dispatch run later in the day), don't
     # retry toward today's already-past deadline -- just try once.
