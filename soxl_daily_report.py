@@ -24,6 +24,7 @@ import math
 import os
 import re
 import sys
+import time
 import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -41,6 +42,13 @@ ET = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
 
 AGENTNEWS_BASE = "https://agentnews.md"
+
+# AgentNews's 00:00 UTC digest is not always published the instant the
+# workflow starts. These two constants define the retry window and MUST
+# stay in sync with the workflow YAML: the cron start time (00:30 UTC) and
+# the job's timeout-minutes (75) both assume a deadline of 01:30 UTC here.
+AGENTNEWS_RETRY_DEADLINE_UTC = (1, 30)   # (hour, minute), 24h, UTC
+AGENTNEWS_RETRY_INTERVAL_SECONDS = 300   # wait 5 minutes between retries
 DIREXION_URL = "https://www.direxion.com/product/daily-semiconductor-bull-bear-3x-etfs"
 TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
 KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
@@ -173,6 +181,45 @@ def fetch_agentnews_00z(target: dt.date) -> tuple[str | None, str]:
             f"EXACT 00:00 UTC AgentNews update unavailable for {target.isoformat()}. "
             "No other AgentNews update time was substituted."
         )
+
+
+def fetch_agentnews_00z_with_retry(
+    target: dt.date,
+    deadline: dt.datetime,
+    interval_seconds: int = AGENTNEWS_RETRY_INTERVAL_SECONDS,
+) -> tuple[str | None, str]:
+    """
+    Same as fetch_agentnews_00z(), but if the page isn't up yet, waits and
+    tries again until `deadline` (an absolute UTC datetime) passes. Always
+    attempts at least once even if called after the deadline has already
+    passed (e.g. a manual workflow_dispatch run in the afternoon), so it
+    never sleeps pointlessly toward a deadline that's already gone.
+    """
+    attempt = 1
+    while True:
+        agent_url, agent_text = fetch_agentnews_00z(target)
+        if agent_url is not None:
+            if attempt > 1:
+                print(f"AgentNews page became available on retry #{attempt}.")
+            return agent_url, agent_text
+
+        now = utc_now()
+        if now >= deadline:
+            print(
+                f"AgentNews page still unavailable after {attempt} attempt(s); "
+                f"deadline {deadline.isoformat()} reached. "
+                "Proceeding without the AgentNews section."
+            )
+            return agent_url, agent_text
+
+        wait_s = min(interval_seconds, (deadline - now).total_seconds())
+        wait_s = max(wait_s, 0)
+        print(
+            f"AgentNews page not ready yet (attempt {attempt}). "
+            f"Retrying in {int(wait_s)}s (deadline {deadline.isoformat()})."
+        )
+        time.sleep(wait_s)
+        attempt += 1
 
 
 def safe_history(ticker: str, period: str = "3mo") -> pd.DataFrame:
@@ -1635,7 +1682,19 @@ def main() -> int:
     print(f"Target report date (KST): {today.isoformat()}")
     print(f"Next US trading day: {next_trade.isoformat()}")
 
-    agent_url, agent_text = fetch_agentnews_00z(today)
+    agentnews_deadline = now_utc.replace(
+        hour=AGENTNEWS_RETRY_DEADLINE_UTC[0],
+        minute=AGENTNEWS_RETRY_DEADLINE_UTC[1],
+        second=0,
+        microsecond=0,
+    )
+    # If the job is somehow already past the deadline clock time when it
+    # starts (e.g. a manual workflow_dispatch run later in the day), don't
+    # retry toward today's already-past deadline -- just try once.
+    if agentnews_deadline <= now_utc:
+        agentnews_deadline = now_utc
+
+    agent_url, agent_text = fetch_agentnews_00z_with_retry(today, agentnews_deadline)
     soxl = technical_snapshot()
     macro = fetch_macro()
 
