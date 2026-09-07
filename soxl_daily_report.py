@@ -48,6 +48,12 @@ KAKAO_SEND_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
 # "나에게 보내기" 기본(텍스트) 템플릿의 text 필드 글자수 한도.
 KAKAO_TEXT_LIMIT = 400
 
+# Telegram의 ⑪ 섹션에 노출할 AgentNews 매칭 경제지표 최대 개수.
+# _economic_event_lines()는 최대 8건까지 후보를 반환하지만, 하루에 실제로
+# 의미 있는 주요 지표가 여러 건 겹치는 경우는 드물기 때문에 가독성을 위해
+# 여기서 상위 몇 건만 자른다. 넘는 건수는 문구로만 안내한다.
+ECON_EVENTS_DISPLAY_LIMIT = 3
+
 SOXL = "SOXL"
 MACRO_TICKERS = {
     # 2Y is NOT fetched from Yahoo ^IRX anymore.
@@ -426,6 +432,11 @@ def fetch_macro() -> dict[str, Any]:
     for name, ticker in MACRO_TICKERS.items():
         result[name] = last_close(ticker)
 
+    # 전거래일 정규장 종가 대비 1일 변동률. 섹션 ①에 표시되는 항목만
+    # 계산한다(2Y Treasury는 위에서 이미 공식 소스 기준 bp로 계산됨).
+    for name in ("10Y Treasury", "VIX", "DXY", "Oil"):
+        result[f"{name}_1d"] = safe_ret(MACRO_TICKERS[name], 1)
+
     return result
 
 
@@ -548,6 +559,20 @@ def signed(v: float | None, digits: int = 2) -> str:
         return f"{float(v):+.{digits}f}"
     except Exception:
         return "N/A"
+
+
+def _macro_change_text(key: str, macro: dict[str, Any]) -> str:
+    """
+    전거래일 정규장 종가 대비 1일 변동. 2Y Treasury는 공식 Treasury/FRED
+    파이프라인에서 이미 계산된 bp 변화를 그대로 쓴다(수익률 변동은
+    관례적으로 bp로 표기하며, 이 값은 스케일이 검증된 소스에서 온다).
+    나머지(10Y/VIX/DXY/Oil)는 1일 변동률(%)을 쓰는데, Yahoo 티커(예:
+    ^TNX)의 정확한 표시 스케일을 이 스크립트가 별도로 검증하지 않으므로
+    절대값 차이(bp) 대신 스케일에 무관하게 항상 올바른 비율(%)을 쓴다.
+    """
+    if key == "2Y Treasury":
+        return f"{signed(macro.get('2Y Treasury change_bp'), 1)}bp"
+    return f"{signed(macro.get(f'{key}_1d'))}%"
 
 
 def relative_position(close: float | None, ma: float | None) -> float | None:
@@ -683,58 +708,122 @@ def _economic_event_lines(agent_text: str, target_date: dt.date) -> list[dict[st
     return out
 
 
-def _economic_interpretation(event_name: str) -> list[str]:
-    """Return the requested lower/near/upper scenario interpretation."""
+def _economic_event_category(event_name: str) -> str:
+    """
+    Classify an AgentNews event line into one indicator bucket. Shared by
+    _economic_interpretation() (scenario text) and _economic_event_label()
+    (display name), so the two can never drift out of sync.
+
+    NOTE: unemployment/jobless/claims is checked BEFORE payroll/nonfarm/
+    employment on purpose. "employment" is a substring of "unemployment",
+    so checking payroll first would silently misclassify jobless-claims
+    events as payroll events -- wrong label AND wrong direction of
+    interpretation. (This was a latent bug in the original ordering.)
+    """
     name = event_name.lower()
 
-    if "cpi" in name or "consumer price" in name or "소비자물가" in name:
-        return [
-            "↓ 예상보다 낮음 → 2Y ↓ → Nasdaq/SOX ↑ → SOXL 강세 가능성",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 높음 → 2Y ↑ → Nasdaq/SOX ↓ → SOXL 약세 가능성",
-        ]
-    if "pce" in name:
-        return [
-            "↓ 예상보다 낮음 → 2Y ↓ → Nasdaq/SOX ↑ → SOXL 강세 가능성",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 높음 → 2Y ↑ → Nasdaq/SOX ↓ → SOXL 약세 가능성",
-        ]
-    if "ppi" in name or "producer price" in name or "생산자물가" in name:
-        return [
-            "↓ 예상보다 낮음 → 2Y ↓ → Nasdaq/SOX ↑ → SOXL 강세 가능성",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 높음 → 2Y ↑ → Nasdaq/SOX ↓ → SOXL 약세 가능성",
-        ]
-    if any(x in name for x in ["payroll", "nonfarm", "employment", "고용", "비농업"]):
-        return [
-            "↓ 예상보다 약함 → 2Y ↓ 가능 → Nasdaq/SOX ↑ 가능 → SOXL 우호적",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 강함 → 2Y ↑ 가능 → Nasdaq/SOX ↓ 가능 → SOXL 부담",
-        ]
     if any(x in name for x in ["unemployment", "jobless", "claims", "실업", "신규실업"]):
-        return [
-            "↑ 예상보다 높음 → 2Y ↓ 가능 → Nasdaq/SOX ↑ 가능 → SOXL 우호적",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↓ 예상보다 낮음 → 2Y ↑ 가능 → Nasdaq/SOX ↓ 가능 → SOXL 부담",
-        ]
+        return "unemployment"
+    if any(x in name for x in ["payroll", "nonfarm", "employment", "고용", "비농업"]):
+        return "payroll"
+    if "cpi" in name or "consumer price" in name or "소비자물가" in name:
+        return "cpi"
+    if "pce" in name:
+        return "pce"
+    if "ppi" in name or "producer price" in name or "생산자물가" in name:
+        return "ppi"
     if any(x in name for x in ["retail sales", "소매판매"]):
-        return [
-            "↓ 예상보다 약함 → 2Y ↓ 가능 → SOXL 단기 우호적이나 경기둔화 여부 확인",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 강함 → 경기에는 긍정적이나 2Y 상승 시 SOXL 부담",
-        ]
+        return "retail_sales"
     if any(x in name for x in ["ism", "pmi"]):
-        return [
-            "↓ 예상보다 약함 → 2Y ↓ 가능하나 경기둔화 우려가 커지면 SOXL 부담",
-            "≈ 예상 → 금리 반응 제한 → SOXL 중립",
-            "↑ 예상보다 강함 → 경기에는 긍정적이나 2Y 상승 시 SOXL 부담",
-        ]
+        return "ism_pmi"
+    if "fomc" in name or "fed" in name or "연준" in name:
+        return "fomc"
+    if "gdp" in name:
+        return "gdp"
+    if "jolts" in name:
+        return "jolts"
+    if "adp" in name:
+        return "adp"
+    return "generic"
 
-    return [
+
+# 지표 카테고리 → 리포트에 노출할 한글 표기.
+_ECON_KOREAN_LABELS = {
+    "cpi": "소비자물가지수(CPI)",
+    "pce": "개인소비지출(PCE) 물가지수",
+    "ppi": "생산자물가지수(PPI)",
+    "payroll": "비농업 고용지표(Nonfarm Payrolls)",
+    "unemployment": "실업 관련 지표(신규실업수당청구·실업률)",
+    "retail_sales": "소매판매",
+    "ism_pmi": "ISM/PMI 제조업지수",
+    "fomc": "FOMC·연준 발언",
+    "gdp": "GDP(국내총생산)",
+    "jolts": "구인·이직보고서(JOLTS)",
+    "adp": "ADP 민간고용",
+}
+
+
+def _economic_event_label(event_name: str) -> str:
+    """
+    Clean, consistently-Korean display name for a matched event. Falls
+    back to a shortened version of the raw AgentNews line only when the
+    keyword classifier doesn't recognize the event, so an unrecognized
+    indicator still shows something instead of being dropped.
+    """
+    category = _economic_event_category(event_name)
+    if category in _ECON_KOREAN_LABELS:
+        return _ECON_KOREAN_LABELS[category]
+    return _shorten(event_name, 60) if event_name else "경제지표"
+
+
+# 카테고리별 시나리오 해석. cpi/pce/ppi는 원래부터 동일한 문구를 썼고,
+# fomc/gdp/jolts/adp는 원래도 전용 분기가 없어 generic으로 빠졌던 것과
+# 동일하다 -- 문구 자체는 하나도 바뀌지 않았다, 분류만 재사용 가능하게
+# 정리한 것.
+_ECON_INTERPRETATION_TEXT: dict[str, list[str]] = {
+    "cpi": [
+        "↓ 예상보다 낮음 → 2Y ↓ → Nasdaq/SOX ↑ → SOXL 강세 가능성",
+        "≈ 예상 → 금리 반응 제한 → SOXL 중립",
+        "↑ 예상보다 높음 → 2Y ↑ → Nasdaq/SOX ↓ → SOXL 약세 가능성",
+    ],
+    "payroll": [
+        "↓ 예상보다 약함 → 2Y ↓ 가능 → Nasdaq/SOX ↑ 가능 → SOXL 우호적",
+        "≈ 예상 → 금리 반응 제한 → SOXL 중립",
+        "↑ 예상보다 강함 → 2Y ↑ 가능 → Nasdaq/SOX ↓ 가능 → SOXL 부담",
+    ],
+    "unemployment": [
+        "↑ 예상보다 높음 → 2Y ↓ 가능 → Nasdaq/SOX ↑ 가능 → SOXL 우호적",
+        "≈ 예상 → 금리 반응 제한 → SOXL 중립",
+        "↓ 예상보다 낮음 → 2Y ↑ 가능 → Nasdaq/SOX ↓ 가능 → SOXL 부담",
+    ],
+    "retail_sales": [
+        "↓ 예상보다 약함 → 2Y ↓ 가능 → SOXL 단기 우호적이나 경기둔화 여부 확인",
+        "≈ 예상 → 금리 반응 제한 → SOXL 중립",
+        "↑ 예상보다 강함 → 경기에는 긍정적이나 2Y 상승 시 SOXL 부담",
+    ],
+    "ism_pmi": [
+        "↓ 예상보다 약함 → 2Y ↓ 가능하나 경기둔화 우려가 커지면 SOXL 부담",
+        "≈ 예상 → 금리 반응 제한 → SOXL 중립",
+        "↑ 예상보다 강함 → 경기에는 긍정적이나 2Y 상승 시 SOXL 부담",
+    ],
+    "generic": [
         "↓ 예상보다 완화적 → 2Y ↓ 가능 → Nasdaq/SOX ↑ 가능 → SOXL 우호적",
         "≈ 예상 → 금리 반응 제한 → SOXL 중립",
         "↑ 예상보다 긴축적 → 2Y ↑ 가능 → Nasdaq/SOX ↓ 가능 → SOXL 부담",
-    ]
+    ],
+}
+_ECON_INTERPRETATION_TEXT["pce"] = _ECON_INTERPRETATION_TEXT["cpi"]
+_ECON_INTERPRETATION_TEXT["ppi"] = _ECON_INTERPRETATION_TEXT["cpi"]
+_ECON_INTERPRETATION_TEXT["fomc"] = _ECON_INTERPRETATION_TEXT["generic"]
+_ECON_INTERPRETATION_TEXT["gdp"] = _ECON_INTERPRETATION_TEXT["generic"]
+_ECON_INTERPRETATION_TEXT["jolts"] = _ECON_INTERPRETATION_TEXT["generic"]
+_ECON_INTERPRETATION_TEXT["adp"] = _ECON_INTERPRETATION_TEXT["generic"]
+
+
+def _economic_interpretation(event_name: str) -> list[str]:
+    """Return the requested lower/near/upper scenario interpretation."""
+    category = _economic_event_category(event_name)
+    return _ECON_INTERPRETATION_TEXT.get(category, _ECON_INTERPRETATION_TEXT["generic"])
 
 
 def build_economic_indicator_section(
@@ -746,9 +835,9 @@ def build_economic_indicator_section(
     """
     Telegram 경제지표 섹션의 고정 구조:
 
-    경제지표 일정
-      → Consensus / Previous
-      → 목표치별 해석
+    경제지표 일정(AgentNews 기준)
+      → 지표명(한글) · 예상치 · 이전치
+      → 지표별 SOXL 해석
       → 실제 2Y Treasury 데이터
     """
     lines: list[str] = []
@@ -769,20 +858,39 @@ def build_economic_indicator_section(
     lines.append("")
     lines.append("[다음 거래일]")
     lines.append(next_trade.strftime("%m/%d"))
+    lines.append("")
 
-    next_events = _economic_event_lines(agent_text or "", next_trade)
-    if not next_events:
+    all_events = _economic_event_lines(agent_text or "", next_trade)
+    shown_events = all_events[:ECON_EVENTS_DISPLAY_LIMIT]
+    extra_count = len(all_events) - len(shown_events)
+
+    if not shown_events:
         lines.append("• 주요 경제지표: 확인 가능한 AgentNews 일정 없음")
     else:
-        for item in next_events:
-            lines.append(f"• 주요 경제지표: {item['event']}")
-            lines.append(f"• Consensus: {item['consensus'] or 'N/A'}")
-            lines.append(f"• Previous: {item['previous'] or 'N/A'}")
+        for idx, item in enumerate(shown_events, start=1):
+            raw_event = item["event"] or ""
+            # 원문은 리포트에 넣지 않고 로그로만 남겨서, 실제로 보내는
+            # 문구는 깔끔한 한글을 유지하면서도 나중에 GitHub Actions
+            # 로그에서 AgentNews 원문과 대조 확인은 가능하게 한다.
+            print(
+                f"[econ] AgentNews 매칭 원문 "
+                f"({_economic_event_category(raw_event)}): {raw_event!r}"
+            )
 
+            label = _economic_event_label(raw_event)
+            consensus = item["consensus"] or "N/A"
+            previous = item["previous"] or "N/A"
+
+            lines.append(f"{idx}. {label}")
+            lines.append(f"   예상치 {consensus}  ·  이전치 {previous}")
+            for interpretation in _economic_interpretation(raw_event):
+                lines.append(f"   {interpretation}")
+            if idx < len(shown_events):
+                lines.append("")
+
+        if extra_count > 0:
             lines.append("")
-            lines.append("[목표치별 SOXL 해석]")
-            for interpretation in _economic_interpretation(item["event"] or ""):
-                lines.append(interpretation)
+            lines.append(f"…AgentNews에서 {extra_count}건 추가 감지(분량상 생략)")
 
     lines.append("")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
@@ -1178,7 +1286,10 @@ def build_report(
     )
     for key in ["2Y Treasury", "10Y Treasury", "VIX", "DXY", "Oil"]:
         if key in macro:
-            lines.append(f"• {key}: {num(macro.get(key))}")
+            lines.append(
+                f"• {key}: {num(macro.get(key))} "
+                f"(전일比 {_macro_change_text(key, macro)})"
+            )
 
     lines.append("")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
@@ -1412,24 +1523,41 @@ def build_kakao_report(
     limit: int = KAKAO_TEXT_LIMIT,
 ) -> str:
     """
-    카카오톡 '나에게 보내기'는 text 필드 글자수 한도가 {limit}자다. 전체
-    리포트(①~⑪)를 그대로 잘라 보내면 앞부분(①, 일부 ⑧)만 남고 실적/
-    경제지표는 통째로 잘려나가므로, 시장상황/트리거/실적/경제지표 네
-    항목을 각각 원본 데이터에서 새로 압축해 만들고 항목별로 공간을
-    배분해서, 어느 한 항목도 나머지를 밀어내지 않고 네 항목 모두
-    메시지에 포함되도록 한다. 그래도 넘칠 경우를 대비해 마지막에
-    {limit}자를 넘지 않도록 한 번 더 강제로 자른다.
+    카카오톡 '나에게 보내기'는 text 필드 글자수 한도가 {limit}자다.
+
+    ① 오늘 시장 상황은 요약하지 않고 그대로(SOXL 수익률 + 이동평균 괴리 +
+    2Y/10Y/VIX/DXY/Oil, 각각 전일比 변동 포함) 최우선으로 포함한다. 남는
+    공간은 트리거/실적/경제지표 세 항목에 공평하게 배분해서, 어느 한
+    항목도 나머지를 완전히 밀어내지 않고 셋 다 메시지에 남도록 한다.
+    (시장 항목이 예외적으로 너무 길어져 세 항목이 최소 공간조차 못 받는
+    극단적인 경우에만, 시장 항목도 줄 단위로 자른다.) 마지막에는 무슨
+    일이 있어도 {limit}자를 넘지 않도록 한 번 더 강제로 자른다.
     """
     a = analysis
 
     market_items = [
         _shorten(
             f"SOXL {num(soxl.get('close'))} | 1일 {pct(soxl.get('ret_1d'))} · "
-            f"5일 {pct(soxl.get('ret_5d'))}",
-            70,
+            f"5일 {pct(soxl.get('ret_5d'))} · 20일 {pct(soxl.get('ret_20d'))}",
+            90,
         ),
-        _shorten(f"{a['regime']} (점수 {a['score']:+.1f})", 70),
+        _shorten(
+            f"이평괴리 20일선 {pct(soxl.get('ma20_dist'))} · "
+            f"60일선 {pct(soxl.get('ma60_dist'))} · 200일선 {pct(soxl.get('ma200_dist'))}",
+            90,
+        ),
     ]
+    macro_labels = {"2Y Treasury": "2Y", "10Y Treasury": "10Y", "VIX": "VIX", "DXY": "DXY", "Oil": "Oil"}
+    for key in ["2Y Treasury", "10Y Treasury", "VIX", "DXY", "Oil"]:
+        if key not in macro:
+            continue
+        market_items.append(
+            _shorten(
+                f"{macro_labels[key]} {num(macro.get(key))}"
+                f"({_macro_change_text(key, macro)})",
+                40,
+            )
+        )
 
     trigger_items = []
     if a.get("bull_trigger"):
@@ -1457,35 +1585,47 @@ def build_kakao_report(
     if next_events:
         econ_items.append(f"다음거래일({next_trade.strftime('%m/%d')}):")
         for item in next_events:
-            event = _shorten(item.get("event") or "", 45)
+            event = _economic_event_label(item.get("event") or "")
             consensus = item.get("consensus") or "N/A"
             econ_items.append(_shorten(f"· {event} (예상 {consensus})", 70))
     if not econ_items:
         econ_items.append("예정된 주요 지표 없음")
 
-    sections = [
-        ("[시장]", market_items),
+    # ① 시장 상황은 요약 대상에서 제외 — 항상 완전한 형태로 먼저 확정한다.
+    market_header = "[시장]"
+    market_block_full = "\n".join([market_header, *market_items])
+
+    other_sections = [
         ("[트리거]", trigger_items),
         ("[실적]", earnings_items),
         ("[경제지표]", econ_items),
     ]
+    other_blocks_full = ["\n".join([header, *items]) for header, items in other_sections]
+    sep_len = len(other_blocks_full)  # market-others 1개 + others 사이 2개 = 3개 개행
 
-    blocks = ["\n".join([header, *items]) for header, items in sections]
+    # 극단적인 경우를 위한 안전장치: 시장 항목이 너무 길어 나머지 세
+    # 항목이 최소 공간조차 못 받게 되면, 그때만 시장 항목도 줄 단위로
+    # 자른다. 평소(전형적인 시세 데이터)에는 이 분기를 타지 않는다.
+    min_other_reserve = 80
+    market_budget_cap = max(limit - min_other_reserve - sep_len, len(market_header))
+    if len(market_block_full) > market_budget_cap:
+        market_block = _fit_section_lines(market_header, market_items, market_budget_cap)
+    else:
+        market_block = market_block_full
 
-    sep_len = len(blocks) - 1  # "\n" joining the four section blocks
-    budget = max(limit - sep_len, 0)
-    lengths = [len(b) for b in blocks]
+    budget_for_others = max(limit - len(market_block) - sep_len, 0)
+    lengths = [len(b) for b in other_blocks_full]
 
-    if sum(lengths) <= budget:
-        return "\n".join(blocks)[:limit]
+    if sum(lengths) <= budget_for_others:
+        fitted_others = other_blocks_full
+    else:
+        allocation = _distribute_budget(lengths, budget_for_others)
+        fitted_others = [
+            _fit_section_lines(header, items, alloc)
+            for (header, items), alloc in zip(other_sections, allocation)
+        ]
 
-    allocation = _distribute_budget(lengths, budget)
-    fitted = [
-        _fit_section_lines(header, items, alloc)
-        for (header, items), alloc in zip(sections, allocation)
-    ]
-
-    return "\n".join(fitted)[:limit]
+    return "\n".join([market_block, *fitted_others])[:limit]
 
 
 def main() -> int:
