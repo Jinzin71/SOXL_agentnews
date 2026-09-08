@@ -884,6 +884,110 @@ def _economic_interpretation(event_name: str) -> list[str]:
     return _ECON_INTERPRETATION_TEXT.get(category, _ECON_INTERPRETATION_TEXT["generic"])
 
 
+# ── AgentNews "desk frame" 요약 (정규식 기반, 무료, LLM 미사용) ─────────────
+#
+# agentnews.md의 Finance/Macro 00:00 UTC 페이지는 일반적인 "CPI Consensus:
+# X / Previous: Y" 형식의 경제지표 캘린더가 아니라, 자체 트레이딩 프레임
+# ("falsifier", "the switch", "anchor" 등 고유 용어)을 매 사이클 채점하는
+# 서술형 분석 리포트다 (실제 페이지 확인 결과). 이 스크립트는 LLM을 호출
+# 하지 않으므로 완전한 번역은 불가능하다. 대신:
+#   1) 페이지 맨 끝의 "**Watch** — 라벨 — 요약 · 라벨 — 요약..." 줄
+#      (소스가 스스로 압축해 둔 한 줄 TL;DR)을 파싱하고,
+#   2) 자주 나오는 영어 전문용어만 최선을 다해 한글로 치환한다.
+# 숫자·bp·%·티커·고유명사는 그대로 둔다 (한국 금융 콘텐츠에서도 흔한
+# 표기 방식). 처음 보는 표현은 치환되지 않고 영어로 남을 수 있다 --
+# 완전한 번역이 아니라 "구조 파싱 + 부분 한글화"임을 감안할 것.
+_AGENTNEWS_LABEL_KO = {
+    "falsifier": "판정지표(falsifier)",
+    "rates": "금리",
+    "correction": "정정",
+    "korea": "한국",
+    "nfp": "고용(NFP)",
+    "payrolls": "고용",
+    "jobs": "고용",
+    "the settle": "종가",
+    "settle": "종가",
+    "yen": "엔화",
+    "oil": "유가",
+    "cross-refs": "관련 지표",
+    "cpi": "소비자물가(CPI)",
+    "fomc": "FOMC",
+    "dxy": "달러인덱스(DXY)",
+}
+
+# (정규식, 치환) 순서대로 적용 -- 더 구체적인 패턴을 먼저 배치.
+_AGENTNEWS_TERM_KO = [
+    (r"\bdoes[- ]not[- ]trip\b", "트리거 안 됨"),
+    (r"\btrips?\b", "트리거됨"),
+    (r"\bantecedents?\b", "선행조건"),
+    (r"\bnot fired\b", "미발동"),
+    (r"\bfired\b", "발동"),
+    (r"\bRESPONDED\b", "반응함"),
+    (r"\bINERT\b", "무반응"),
+    (r"\bUNTESTABLE\b", "판정불가"),
+    (r"\bSCORED\b", "채점됨"),
+    (r"\bholds\b", "유지됨"),
+    (r"\bheld\b", "유지"),
+    (r"\bconfirms?\b", "확인"),
+    (r"\bsessions?\b", "세션"),
+    (r"\bsettles?(d)?\b", "종가"),
+    (r"\bwatch\b", "주시"),
+    (r"\bexcursion\b", "이탈폭"),
+    (r"\bdivergence\b", "괴리"),
+    (r"\bunchanged\b", "변동없음"),
+    (r"\bsince\b", "이후"),
+    (r"\btoday'?s?\b", "오늘"),
+    (r"\bnone\b", "없음"),
+    (r"\bmaterial\b", "유의미한"),
+    (r"\brelative to\b", "대비"),
+]
+
+
+def _agentnews_translate_fragment(text: str) -> str:
+    """Best-effort term substitution -- see module note above."""
+    out = text
+    for pattern, ko in _AGENTNEWS_TERM_KO:
+        out = re.sub(pattern, ko, out, flags=re.IGNORECASE)
+    return out
+
+
+def _agentnews_frame_summary_ko(agent_text: str | None) -> list[str]:
+    """
+    Parse the trailing "**Watch** — label — takeaway · label — takeaway..."
+    line, if present, into short Korean-labeled bullet lines. Returns an
+    empty list when no Watch line is found (e.g. fetch failed, or a future
+    edition changes format) so callers fall back cleanly instead of
+    showing a broken partial parse.
+    """
+    if not agent_text:
+        return []
+
+    watch_match = re.search(r"\*\*Watch\*\*\s*(?:—|-)\s*(.+)", agent_text)
+    if not watch_match:
+        return []
+
+    segments = [s.strip() for s in watch_match.group(1).split("·") if s.strip()]
+
+    lines: list[str] = []
+    for seg in segments:
+        seg_match = re.match(r"\*\*(.+?)\*\*\s*(?:—|-)\s*(.+)", seg)
+        if not seg_match:
+            continue
+        label_ko = _AGENTNEWS_LABEL_KO.get(seg_match.group(1).strip().lower(), seg_match.group(1).strip())
+        takeaway_ko = _agentnews_translate_fragment(seg_match.group(2).strip().rstrip(". "))
+        lines.append(f"· {label_ko}: {takeaway_ko}")
+
+    return lines
+
+
+def _agentnews_frame_headline_ko(frame_lines: list[str]) -> str | None:
+    """Prefer the falsifier line (the core trading signal) for space-tight displays."""
+    for line in frame_lines:
+        if "판정지표" in line:
+            return line
+    return frame_lines[0] if frame_lines else None
+
+
 def build_economic_indicator_section(
     agent_text: str | None,
     today: dt.date,
@@ -893,9 +997,8 @@ def build_economic_indicator_section(
     """
     Telegram 경제지표 섹션의 고정 구조:
 
-    경제지표 일정(AgentNews 기준)
-      → 지표명(한글) · 예상치 · 이전치
-      → 지표별 SOXL 해석
+    AgentNews 프레임 요약(정규식 기반 한글화, 주 콘텐츠)
+      → 경제지표 캘린더 항목(있으면 보너스로 표시)
       → 실제 2Y Treasury 데이터
     """
     lines: list[str] = []
@@ -918,13 +1021,18 @@ def build_economic_indicator_section(
     lines.append(next_trade.strftime("%m/%d"))
     lines.append("")
 
+    frame_lines = _agentnews_frame_summary_ko(agent_text)
+    if frame_lines:
+        lines.append("[AgentNews 프레임 요약 — 정규식 기반, 참고용]")
+        lines.extend(frame_lines)
+        lines.append("")
+
     all_events = _economic_event_lines(agent_text or "", next_trade)
     shown_events = all_events[:ECON_EVENTS_DISPLAY_LIMIT]
     extra_count = len(all_events) - len(shown_events)
 
-    if not shown_events:
-        lines.append("• 주요 경제지표: 확인 가능한 AgentNews 일정 없음")
-    else:
+    if shown_events:
+        lines.append("[경제지표 캘린더 항목 감지]")
         for idx, item in enumerate(shown_events, start=1):
             raw_event = item["event"] or ""
             # 원문은 리포트에 넣지 않고 로그로만 남겨서, 실제로 보내는
@@ -949,8 +1057,12 @@ def build_economic_indicator_section(
         if extra_count > 0:
             lines.append("")
             lines.append(f"…AgentNews에서 {extra_count}건 추가 감지(분량상 생략)")
+        lines.append("")
 
-    lines.append("")
+    if not frame_lines and not shown_events:
+        lines.append("• AgentNews: 확인 가능한 내용 없음")
+        lines.append("")
+
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append("실제 2Y 금리 데이터")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
@@ -987,7 +1099,29 @@ def build_economic_indicator_section(
 
     return lines
 
-def scenario_analysis(soxl, macro, earnings):
+def _agentnews_falsifier_tripped(agent_text: str | None) -> bool | None:
+    """
+    True if AgentNews's frame explicitly says the falsifier TRIPPED today,
+    False if it explicitly says it did NOT trip, None if undetermined
+    (fetch failed, or the phrase isn't present in the expected form).
+    Scoped to a window right after the word "falsifier" so this can't
+    accidentally match an unrelated trip/no-trip mention elsewhere on the
+    page (e.g. a different factor's own trigger language).
+    """
+    if not agent_text:
+        return None
+    window_match = re.search(r"falsifier.{0,200}", agent_text, re.IGNORECASE | re.DOTALL)
+    if not window_match:
+        return None
+    window = window_match.group(0)
+    if re.search(r"does[- ]not[- ]trip", window, re.IGNORECASE):
+        return False
+    if re.search(r"\btrips?\b", window, re.IGNORECASE):
+        return True
+    return None
+
+
+def scenario_analysis(soxl, macro, earnings, agent_text=None):
     """
     Adaptive daily scenario engine.
 
@@ -1139,6 +1273,45 @@ def scenario_analysis(soxl, macro, earnings):
             add_factor("금리곡선", "negative", 3, "단기금리가 장기금리보다 높은 역전 상태", f"2Y {fmt_num(y2)}%, 10Y {fmt_num(y10)}%")
         elif y10 is not None:
             add_factor("금리곡선", "neutral", 2, "2Y-10Y 관계는 보조 변수로 관찰", f"2Y {fmt_num(y2)}%, 10Y {fmt_num(y10)}%")
+
+    # --- AgentNews falsifier (Jin's own framework's threshold-breach signal) ---
+    # Direction comes from the reliable 2Y bp change already fetched from
+    # Treasury/FRED (see fetch_2y_with_fallback) -- NOT from regex-parsing
+    # AgentNews prose, which is best-effort only. AgentNews's own trip /
+    # does-not-trip judgment instead sets how much WEIGHT this factor
+    # carries: a trip means Jin's own framework judged today's move
+    # significant enough to matter; a non-trip is confirmatory (anchor
+    # holding) rather than a fresh directional push, so it stays low-weight
+    # and does not move the score.
+    falsifier_tripped = _agentnews_falsifier_tripped(agent_text)
+    y2_chg = macro.get("2Y Treasury change_bp")
+    y2_chg = float(y2_chg) if isinstance(y2_chg, (int, float)) else None
+
+    if falsifier_tripped is True:
+        if y2_chg is not None and y2_chg != 0:
+            direction = "positive" if y2_chg < 0 else "negative"
+            score += 2.5 if direction == "positive" else -2.5
+            add_factor(
+                "AgentNews Falsifier",
+                direction, 5,
+                "2Y 급변으로 falsifier 트리거 — front-end 이탈이 확인된 상태",
+                f"2Y {y2_chg:+.1f}bp, 트리거됨"
+            )
+        else:
+            add_factor(
+                "AgentNews Falsifier",
+                "neutral", 3,
+                "falsifier 트리거됐으나 방향 판단에 필요한 2Y 변화폭 데이터 없음",
+                "데이터 제한"
+            )
+    elif falsifier_tripped is False:
+        add_factor(
+            "AgentNews Falsifier",
+            "neutral", 2,
+            "falsifier 미트리거 — anchor 유지 상태(확인 신호, 점수에는 미반영)",
+            f"2Y {fmt_num(y2_chg) if y2_chg is not None else 'N/A'}bp"
+        )
+    # falsifier_tripped is None (page unavailable or phrasing not matched) -> skip, no factor.
 
     # --- SOX / Nasdaq relative strength ---
     if rs_1d is not None:
@@ -1322,7 +1495,7 @@ def build_report(
     today=None,
     next_trade=None,
 ):
-    a = scenario_analysis(soxl, macro, earnings)
+    a = scenario_analysis(soxl, macro, earnings, agent_text)
     now_kst = datetime.now(timezone.utc).astimezone(
         timezone(timedelta(hours=9))
     )
@@ -1355,6 +1528,9 @@ def build_report(
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"현재 상태: {a['regime']}")
     lines.append(f"적응형 시장점수: {a['score']:+.1f}")
+    frame_headline = _agentnews_frame_headline_ko(_agentnews_frame_summary_ko(agent_text))
+    if frame_headline:
+        lines.append(f"참고(AgentNews 프레임): {frame_headline.lstrip('· ').strip()}")
     lines.append(
         "→ 오늘 데이터에서 영향도가 가장 큰 변수들을 기준으로 "
         "강세·기준·약세 경로를 매일 다시 구성합니다."
@@ -1639,6 +1815,9 @@ def build_kakao_report(
     econ_items = []
     if today == dt.date(2026, 9, 7):
         econ_items.append("오늘(휴장): 미국 노동절")
+    frame_headline = _agentnews_frame_headline_ko(_agentnews_frame_summary_ko(agent_text))
+    if frame_headline:
+        econ_items.append(_shorten(frame_headline, 80))
     next_events = _economic_event_lines(agent_text or "", next_trade)[:2]
     if next_events:
         econ_items.append(f"다음거래일({next_trade.strftime('%m/%d')}):")
@@ -1686,12 +1865,78 @@ def build_kakao_report(
     return "\n".join([market_block, *fitted_others])[:limit]
 
 
+def already_sent_today_via_github_actions(now_utc: dt.datetime) -> bool:
+    """
+    True if an earlier run of this same GitHub Actions workflow already
+    completed successfully today (UTC calendar date).
+
+    The workflow schedules two triggers (00:30 and 01:45 UTC) because
+    GitHub's own docs note that scheduled runs "can be delayed... [or]
+    workflow runs being dropped" under load. Two triggers only helps if
+    running both doesn't send the Telegram/Kakao report twice, hence this
+    check via GitHub's own Actions REST API using the auto-provided
+    GITHUB_TOKEN -- no extra secret needed.
+
+    Always returns False outside GitHub Actions (e.g. a local run) or if
+    the check itself fails for any reason, so this can only ever cause an
+    extra send, never a wrongly-skipped one.
+    """
+    token = os.environ.get("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    workflow_name = os.environ.get("GITHUB_WORKFLOW")
+    current_run_id = os.environ.get("GITHUB_RUN_ID")
+
+    if not (token and repo and workflow_name and current_run_id):
+        return False
+
+    try:
+        r = requests.get(
+            f"https://api.github.com/repos/{repo}/actions/runs",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            params={"status": "success", "per_page": 20},
+            timeout=15,
+        )
+        r.raise_for_status()
+        runs = r.json().get("workflow_runs", [])
+    except Exception as e:
+        print(f"Duplicate-run check failed ({e}); proceeding as normal.")
+        return False
+
+    today_utc = now_utc.date()
+    for run in runs:
+        if str(run.get("id")) == str(current_run_id):
+            continue
+        if run.get("name") != workflow_name:
+            continue
+        started = run.get("run_started_at") or run.get("created_at")
+        if not started:
+            continue
+        try:
+            run_date = datetime.fromisoformat(started.replace("Z", "+00:00")).date()
+        except ValueError:
+            continue
+        if run_date == today_utc:
+            print(f"Earlier successful run found today (run id {run.get('id')}).")
+            return True
+
+    return False
+
+
 def main() -> int:
     now_utc = utc_now()
     today, next_trade = target_dates(now_utc)
 
     print(f"Target report date (KST): {today.isoformat()}")
     print(f"Next US trading day: {next_trade.isoformat()}")
+
+    if already_sent_today_via_github_actions(now_utc):
+        print("Today's report was already sent by an earlier run. Skipping.")
+        return 0
+
 
     agentnews_deadline = now_utc.replace(
         hour=AGENTNEWS_RETRY_DEADLINE_UTC[0],
@@ -1747,7 +1992,7 @@ def main() -> int:
     # build_report() derives the same analysis internally; recomputing it
     # here is cheap (pure function, no I/O) and lets the compact Kakao
     # summary pull from it without re-parsing the fully formatted report.
-    analysis = scenario_analysis(soxl, macro, earnings)
+    analysis = scenario_analysis(soxl, macro, earnings, agent_text)
 
     Path("latest_soxl_report.txt").write_text(report, encoding="utf-8")
     print("Report saved: latest_soxl_report.txt")
