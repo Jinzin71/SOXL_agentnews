@@ -1,0 +1,66 @@
+name: SOXL Daily Scenario Report
+
+on:
+  workflow_dispatch:
+  schedule:
+    # GitHub Actions cron is UTC ONLY -- there is no native "KST" schedule.
+    # 00:30 UTC IS 09:30 KST (UTC+9), the exact same instant, not two
+    # different windows.
+    #
+    # GitHub's own docs warn that scheduled runs "can be delayed... [and]
+    # workflow runs [can end up] being dropped" under load -- this is a
+    # platform-level limitation, not something a single well-chosen cron
+    # time can fully avoid. So there are two attempts instead of one:
+    #   - 00:30 UTC (09:30 KST): primary attempt.
+    #   - 01:45 UTC (10:45 KST): backup, in case the primary trigger never
+    #     fires. Deliberately AFTER the primary's worst-case finish time
+    #     (00:30 start + up to ~60 min AgentNews retry + a few min for the
+    #     rest of the pipeline), so the two runs don't overlap.
+    #
+    # soxl_daily_report.py checks GitHub's own Actions API on startup
+    # (already_sent_today_via_github_actions) and exits immediately if an
+    # earlier run already sent today's report, so having two triggers
+    # never results in a duplicate Telegram/Kakao message -- whichever
+    # one actually fires first "wins", and the other becomes a no-op.
+    #
+    # The 00:30 start, the AGENTNEWS_RETRY_DEADLINE_UTC in the script, and
+    # timeout-minutes below are coupled -- keep them in sync if you change
+    # any one of them.
+    - cron: "30 0 * * *"
+    - cron: "45 1 * * *"
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    # Generous enough to cover the AgentNews retry window (up to ~60 min,
+    # 00:30-01:30 UTC) plus the rest of the pipeline and GitHub Actions'
+    # own scheduling jitter. The backup trigger (01:45 UTC) normally exits
+    # in seconds via the duplicate-run check, or a couple of minutes if it
+    # ends up doing the real run -- either way, well under this ceiling.
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read   # needed to check today's prior runs (duplicate-send guard)
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run SOXL report
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
+          KAKAO_CLIENT_SECRET: ${{ secrets.KAKAO_CLIENT_SECRET }}
+          KAKAO_REFRESH_TOKEN: ${{ secrets.KAKAO_REFRESH_TOKEN }}
+        run: python soxl_daily_report.py
