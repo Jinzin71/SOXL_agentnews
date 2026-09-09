@@ -28,6 +28,7 @@ on:
     # any one of them.
     - cron: "30 0 * * *"
     - cron: "45 1 * * *"
+    # resync marker: 2026-09-09 — GitHub 스케줄 재등록 유도용, 동작에는 영향 없음
 
 jobs:
   report:
