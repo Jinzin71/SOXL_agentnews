@@ -1228,6 +1228,192 @@ def _agentnews_frame_headline_ko(frame_lines: list[str]) -> str | None:
     return frame_lines[0] if frame_lines else None
 
 
+
+# ---------------------------------------------------------------------------
+# AgentNews 전체 Markdown -> 한국어 분석/요약
+# ---------------------------------------------------------------------------
+_AGENTNEWS_SUMMARY_SECTION_PATTERNS = [
+    re.compile(r"^#{1,4}\s+(.+?)\s*$"),
+    re.compile(r"^\*\*(.+?)\*\*\s*$"),
+]
+
+_AGENTNEWS_ANALYSIS_RULES = [
+    (r"\b(hawkish|higher for longer|tightening|rate hike|rates? higher)\b", "금리 상승/긴축 부담"),
+    (r"\b(dovish|rate cut|easing|lower rates?|disinflation)\b", "금리 하락/완화 기대"),
+    (r"\b(inflation|cpi|ppi|pce|prices?)\b", "인플레이션"),
+    (r"\b(recession|slowdown|weak demand|contraction)\b", "경기 둔화 위험"),
+    (r"\b(growth|expansion|resilient|strong demand)\b", "성장/수요 견조"),
+    (r"\b(ai|artificial intelligence|data cent(er|re)|gpu|semiconductor|chip)\b", "AI·반도체 수요"),
+    (r"\b(capex|capital expenditure|spending)\b", "설비투자/CapEx"),
+    (r"\b(yield|treasury|bond|term premium)\b", "채권금리"),
+    (r"\b(dollar|dxy|usd)\b", "달러"),
+    (r"\b(oil|brent|wti|energy)\b", "유가/에너지"),
+    (r"\b(volatility|vix|risk[- ]off|risk[- ]on)\b", "위험선호/변동성"),
+]
+
+
+def _agentnews_clean_markdown_line(line: str) -> str:
+    line = re.sub(r"`([^`]*)`", r"\1", line)
+    line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)
+    line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
+    line = re.sub(r"[*_>#]+", " ", line)
+    line = re.sub(r"\s+", " ", line).strip(" -•·—")
+    return line.strip()
+
+
+def _agentnews_sentence_score(text: str) -> int:
+    """Rank sentences by information density rather than position alone."""
+    low = text.lower()
+    score = 0
+    for pattern, _ in _AGENTNEWS_ANALYSIS_RULES:
+        if re.search(pattern, low, re.I):
+            score += 3
+    if re.search(r"\d+(?:\.\d+)?\s*%|\d+(?:\.\d+)?\s*bp", text, re.I):
+        score += 2
+    if re.search(r"\b(why|because|therefore|however|but|vs\.?|versus|trigger|falsifier|signal)\b", low):
+        score += 2
+    if 45 <= len(text) <= 260:
+        score += 1
+    return score
+
+
+def _agentnews_translate_sentence(text: str) -> str:
+    """Conservative Koreanization: translate finance terms, preserve numbers/tickers."""
+    out = _agentnews_translate_fragment(text)
+    replacements = [
+        (r"\bTreasury yields?\b", "미 국채금리"),
+        (r"\bfront[- ]end\b", "단기금리 구간"),
+        (r"\blong[- ]end\b", "장기금리 구간"),
+        (r"\bsoft landing\b", "연착륙"),
+        (r"\bhard landing\b", "경착륙"),
+        (r"\bpricing\b", "시장 가격반영"),
+        (r"\bpriced in\b", "선반영"),
+        (r"\bexpectations?\b", "기대"),
+        (r"\bearnings\b", "실적"),
+        (r"\bguidance\b", "가이던스"),
+        (r"\bbeat\b", "예상 상회"),
+        (r"\bmiss\b", "예상 하회"),
+        (r"\bdemand\b", "수요"),
+        (r"\bsupply\b", "공급"),
+        (r"\bmargins?\b", "마진"),
+        (r"\brelative strength\b", "상대강도"),
+        (r"\bdownside\b", "하방 위험"),
+        (r"\bupside\b", "상방 여지"),
+        (r"\brisk[- ]off\b", "위험회피"),
+        (r"\brisk[- ]on\b", "위험선호"),
+    ]
+    for pattern, ko in replacements:
+        out = re.sub(pattern, ko, out, flags=re.I)
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def _agentnews_extract_candidate_lines(agent_text: str) -> list[str]:
+    """Extract prose/bullets from the Markdown while dropping navigation/chrome."""
+    if not agent_text:
+        return []
+    candidates: list[str] = []
+    for raw in agent_text.splitlines():
+        line = _agentnews_clean_markdown_line(raw)
+        if not line or len(line) < 25:
+            continue
+        low = line.lower()
+        if low in {"finance", "archive", "sources", "references", "table of contents"}:
+            continue
+        if re.fullmatch(r"[-=]{3,}", line):
+            continue
+        candidates.append(line)
+    # de-duplicate while preserving order
+    seen = set()
+    out = []
+    for x in candidates:
+        key = re.sub(r"\s+", " ", x).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(x)
+    return out
+
+
+def _agentnews_summary_ko(agent_text: str | None, max_points: int = 6) -> dict[str, Any]:
+    """
+    Produce a deterministic Korean summary/analysis from the *entire* verified
+    00:00 UTC Markdown. No external AI/API is required, so GitHub Actions can
+    always produce the section. The algorithm ranks information-dense lines,
+    groups them by macro theme, and then derives a conditional SOXL implication.
+    """
+    if not agent_text:
+        return {"available": False, "summary": [], "themes": [], "soxl_view": None}
+
+    lines = _agentnews_extract_candidate_lines(agent_text)
+    ranked = sorted(
+        enumerate(lines),
+        key=lambda p: (_agentnews_sentence_score(p[1]), -p[0]),
+        reverse=True,
+    )
+    chosen = []
+    seen_norm = set()
+    for _, text in ranked:
+        norm = re.sub(r"\W+", "", text.lower())
+        if not norm or norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+        chosen.append(text)
+        if len(chosen) >= max_points:
+            break
+
+    theme_hits: dict[str, int] = {}
+    for text in lines:
+        low = text.lower()
+        for pattern, theme in _AGENTNEWS_ANALYSIS_RULES:
+            if re.search(pattern, low, re.I):
+                theme_hits[theme] = theme_hits.get(theme, 0) + 1
+
+    themes = [k for k, _ in sorted(theme_hits.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+
+    rates_up = sum(1 for t in lines if re.search(r"hawkish|higher for longer|tightening|rate hike|yields? (?:rise|higher|up)", t, re.I))
+    rates_down = sum(1 for t in lines if re.search(r"dovish|rate cut|easing|lower rates?|yields? (?:fall|lower|down)", t, re.I))
+    semis_up = sum(1 for t in lines if re.search(r"ai|data cent(?:er|re)|gpu|semiconductor|chip|strong demand|capex", t, re.I))
+    risk_off = sum(1 for t in lines if re.search(r"risk[- ]off|volatility|vix|recession|slowdown|weak demand", t, re.I))
+
+    if rates_up > rates_down and risk_off >= semis_up:
+        soxl_view = "하방 부담 우세: 금리/위험회피 신호가 반도체 수요 신호보다 강한지 확인"
+    elif rates_down > rates_up and semis_up > risk_off:
+        soxl_view = "상방 여지: 완화 기대와 AI·반도체 수요 신호가 함께 유지되는지 확인"
+    elif semis_up > risk_off:
+        soxl_view = "상방 조건 존재: 반도체 수요 신호는 긍정적이나 금리·밸류에이션 확인 필요"
+    elif risk_off > semis_up:
+        soxl_view = "하방 경계: 위험회피/경기둔화 신호가 반도체 수요 신호를 압도하는지 확인"
+    else:
+        soxl_view = "중립: 신호가 혼재되어 후속 금리·SOX 가격 반응 확인 필요"
+
+    return {
+        "available": bool(chosen),
+        "summary": [_agentnews_translate_sentence(x) for x in chosen],
+        "themes": themes,
+        "soxl_view": soxl_view,
+        "source_chars": len(agent_text),
+        "source_lines": len(lines),
+    }
+
+
+def _agentnews_summary_section_ko(agent_text: str | None) -> list[str]:
+    result = _agentnews_summary_ko(agent_text)
+    if not result.get("available"):
+        return ["• AgentNews 전체 Markdown을 분석할 수 있는 내용 없음"]
+
+    lines = ["[AgentNews 전체 원문 분석·한글 요약]"]
+    for i, text in enumerate(result["summary"], start=1):
+        lines.append(f"{i}. {text}")
+    if result.get("themes"):
+        lines.append("• 핵심 테마: " + " · ".join(result["themes"]))
+    if result.get("soxl_view"):
+        lines.append("• SOXL 관점: " + result["soxl_view"])
+    lines.append(
+        f"• 분석 범위: 검증된 00:00 UTC Markdown {result.get('source_lines', 0)}개 문장/라인, "
+        f"{result.get('source_chars', 0):,}자"
+    )
+    return lines
+
+
 def build_economic_indicator_section(
     agent_text: str | None,
     today: dt.date,
@@ -1785,6 +1971,7 @@ def build_report(
     frame_headline = _agentnews_frame_headline_ko(_agentnews_frame_summary_ko(agent_text))
     if frame_headline:
         lines.append(f"참고(AgentNews 프레임): {frame_headline.lstrip('· ').strip()}")
+    lines.extend(_agentnews_summary_section_ko(agent_text))
     lines.append(
         "→ 오늘 데이터에서 영향도가 가장 큰 변수들을 기준으로 "
         "강세·기준·약세 경로를 매일 다시 구성합니다."
@@ -2214,6 +2401,14 @@ def main() -> int:
         agentnews_deadline = now_utc
 
     agent_url, agent_text = fetch_agentnews_00z_with_retry(today, agentnews_deadline)
+    if agent_url and agent_text:
+        _agentnews_summary = _agentnews_summary_ko(agent_text)
+        print(
+            "AgentNews Korean analysis ready: "
+            f"{_agentnews_summary.get('source_lines', 0)} lines / "
+            f"{_agentnews_summary.get('source_chars', 0):,} chars / "
+            f"themes={_agentnews_summary.get('themes', [])}"
+        )
     soxl = technical_snapshot()
     macro = fetch_macro()
 
