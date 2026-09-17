@@ -17,7 +17,7 @@ on:
     #     (00:30 start + up to ~60 min AgentNews retry + a few min for the
     #     rest of the pipeline), so the two runs don't overlap.
     #
-    # soxl_daily_report.py checks GitHub's own Actions API on startup
+    # soxl_daily_report_json.py checks GitHub's own Actions API on startup
     # (already_sent_today_via_github_actions) and exits immediately if an
     # earlier run already sent today's report, so having two triggers
     # never results in a duplicate Telegram/Kakao message -- whichever
@@ -64,4 +64,4 @@ jobs:
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
           KAKAO_CLIENT_SECRET: ${{ secrets.KAKAO_CLIENT_SECRET }}
           KAKAO_REFRESH_TOKEN: ${{ secrets.KAKAO_REFRESH_TOKEN }}
-        run: python soxl_daily_report.py
+        run: python soxl_daily_report_json.py
