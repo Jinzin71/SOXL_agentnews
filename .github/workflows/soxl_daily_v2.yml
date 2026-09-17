@@ -29,7 +29,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           # 1순위 → 2순위 → 3순위 자동 fallback
-          GEMINI_MODELS: gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-pro
+          GEMINI_MODELS: gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-pro-preview
           # 각 모델은 일시적 오류(429/5xx) 발생 시 2회까지 시도
           GEMINI_MAX_RETRIES: "2"
           GEMINI_RETRY_BASE_SECONDS: "30"
