@@ -28,7 +28,12 @@ jobs:
       - name: Run AgentNews-only report + notifications
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: gemini-3.5-flash
+          # 1순위 → 2순위 → 3순위 자동 fallback
+          GEMINI_MODELS: gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-pro
+          # 각 모델은 일시적 오류(429/5xx) 발생 시 2회까지 시도
+          GEMINI_MAX_RETRIES: "2"
+          GEMINI_RETRY_BASE_SECONDS: "30"
+          GEMINI_RETRY_MAX_SECONDS: "180"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
