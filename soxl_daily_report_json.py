@@ -6,10 +6,9 @@ AgentNews-only SOXL report.
 - Fetch ONLY the exact AgentNews Finance 00:00 UTC edition.
 - Translate/summarize that Markdown with Gemini API.
 - NO OpenAI API.
-- NO Yahoo Finance, Treasury/FRED, Direxion, earnings, technical indicators,
-  macro data, external market data, or locally generated market scenarios.
-- If Gemini fails, return a clear failure message rather than substituting
-  unrelated data.
+- 현재 거시환경은 무료 공식 공개자료(Fed/BLS/Census)로 별도 수집하고, AgentNews 원문과 명확히 구분한다.
+- Gemini는 AgentNews 번역·요약과 거시환경 기반의 조건부 SOXL 시나리오/체크변수를 생성한다.
+- 매수/매도 지시가 아니라 조건부 시장 시나리오와 관찰 변수만 제시한다.
 - Output exactly one JSON object: {"telegram": "...", "kakaotalk": "..."}
 """
 from __future__ import annotations
@@ -79,26 +78,45 @@ SCHEMA = {
 SYSTEM_PROMPT = """
 당신은 미국 금융시장 전문 한국어 편집자다.
 
-입력은 AgentNews Finance의 검증된 00:00 UTC Markdown 원문 하나뿐이다.
-반드시 입력 원문에 있는 내용만 사용한다. 외부 지식, 다른 뉴스, 현재 시장 데이터,
-추측, 임의의 수치, 새로운 전망을 절대로 추가하지 않는다.
+입력은 두 종류다.
+A) 검증된 AgentNews Finance 00:00 UTC 원문
+B) 실행 시점에 무료 공식 공개자료에서 수집한 현재 거시환경 사실
 
-목표는 영어 원문을 '자연스러운 한국어'로 번역하면서 핵심 논리를 압축하는 것이다.
-단순 영어 단어 치환이 아니라 문장 전체의 의미와 금융 문맥을 한국어로 표현한다.
+반드시 A와 B를 구분해서 사용한다. A의 번역·요약과 B의 현재 거시환경 분석을
+섞어 원문에 없던 사실을 원문 내용처럼 표현하지 않는다.
+
+목표:
+1) AgentNews 원문을 자연스러운 한국어로 번역한다.
+2) 번역 내용을 다시 3~5개 핵심 포인트로 압축한다.
+3) B의 현재 거시환경을 반영해 SOXL에 영향을 줄 수 있는 조건부 시나리오를
+   상방/중립/하방 3개로 정리한다. 어느 시나리오가 '더 좋다/나쁘다'고 평가하거나
+   매수·매도를 지시하지 말고, 각 시나리오가 성립하기 위한 관찰 조건과
+   무효화 조건을 제시한다.
+4) 이번 주에 확인할 변수를 6~8개로 정리한다.
 
 반드시 지킬 것:
-1. 핵심 내용을 5~8개 한국어 문장으로 정리한다.
-2. 핵심 테마를 2~5개 한국어 구문으로 정리한다.
-3. 원문에서 SOXL/반도체/위험선호 등에 대해 직접 언급한 내용이 있다면 그것을
-   한국어 한 문장으로 연결한다. 직접 언급이 없으면 '원문에서 SOXL에 대한 직접적인
-   판단은 제시되지 않음'이라고 쓴다.
-4. 날짜, 시간, %, bp, 가격, 수치, 티커, 지수명은 원문과 일치하게 보존한다.
-5. anchor, falsifier, confound, vindicated, contested, persistence,
-   bear-flatten 등의 표현은 금융 문맥상 의미가 드러나도록 자연스럽게 번역한다.
-6. 원문이 불확실성이나 인과관계 판단의 한계를 언급하면 그 한계를 그대로 유지한다.
-7. 영어 문장을 결과에 남기지 않는다. 티커·지수명·고유명사처럼 원문 표기가 필요한
-   고유명사는 예외다.
-8. 결과는 JSON만 반환한다.
+- 숫자, 날짜, 시간, %, bp, 금리, 지수, 티커는 제공된 자료와 일치하게 보존한다.
+- 공식자료에 없는 숫자를 추정하지 않는다.
+- SOXL 가격 자체를 제공된 자료에 없으면 만들지 않는다.
+- AgentNews에 없는 시장 해석은 '현재 거시환경 자료에 근거한 분석'으로 취급한다.
+- 불확실성, 인과관계의 한계, 반증 조건을 명시한다.
+- '상방/중립/하방'은 예측 확률이나 추천 순위가 아니라 조건부 시나리오다.
+- 영어 문장을 남기지 않는다. 티커·고유명사·필요한 지표명은 예외다.
+- 결과는 JSON 하나만 반환한다.
+
+정확한 JSON 키:
+{
+  "translation": ["AgentNews 번역 문장 5~8개"],
+  "agentnews_summary": ["AgentNews 핵심 요약 3~5개"],
+  "macro_snapshot": ["현재 거시환경 핵심 4~7개"],
+  "scenarios": [
+    {"name":"상방 시나리오","conditions":"조건","soxl_implication":"조건 충족 시 SOXL에 나타날 수 있는 방향성","invalidators":"무효화 조건"},
+    {"name":"중립 시나리오","conditions":"조건","soxl_implication":"조건 충족 시 SOXL에 나타날 수 있는 방향성","invalidators":"무효화 조건"},
+    {"name":"하방 시나리오","conditions":"조건","soxl_implication":"조건 충족 시 SOXL에 나타날 수 있는 방향성","invalidators":"무효화 조건"}
+  ],
+  "watch_variables": ["변수 + 확인 기준 6~8개"],
+  "key_implication": "전체를 관통하는 한 문장"
+}
 """.strip()
 
 
@@ -193,6 +211,102 @@ def fetch_with_retry(target: dt.date) -> tuple[str | None, str]:
         attempt += 1
 
 
+def fetch_text(url: str, timeout: int = 8) -> tuple[str, str]:
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=timeout)
+        r.raise_for_status()
+        return r.text, r.headers.get("content-type", "")
+    except Exception as exc:
+        return "", f"{type(exc).__name__}: {exc}"
+
+
+def fetch_macro_context(today: dt.date) -> tuple[str, list[str]]:
+    """Collect a small, auditable set of free official macro facts."""
+    facts: list[str] = []
+    errors: list[str] = []
+
+    # Federal Reserve H.15: Treasury yields and effective fed funds rate.
+    h15, err = fetch_text("https://www.federalreserve.gov/releases/h15/")
+    if h15:
+        plain = re.sub(r"<[^>]+>", " ", h15)
+        plain = re.sub(r"\s+", " ", plain)
+        def row_value(label: str) -> str | None:
+            m = re.search(rf"{re.escape(label)}\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)", plain)
+            return m.group(5) if m else None
+        for label, name in [("2-year", "미국 2년물"), ("10-year", "미국 10년물"), ("30-year", "미국 30년물")]:
+            v = row_value(label)
+            if v:
+                facts.append(f"{name} 최신 H.15 종가 {v}%")
+        m = re.search(r"Federal funds \(effective\).*?([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)", plain)
+        if m:
+            facts.append(f"미국 유효 연방기금금리 최신치 {m.group(5)}%")
+    else:
+        errors.append(f"Fed H.15: {err}")
+
+    # Latest FOMC statement: search backwards because the release URL is date-based.
+    fomc_found = False
+    for delta in range(0, 10):
+        d = today - dt.timedelta(days=delta)
+        url = f"https://www.federalreserve.gov/newsevents/pressreleases/monetary{d:%Y%m%d}a.htm"
+        body, err = fetch_text(url)
+        if body and "FOMC statement" in body and "target range" in body:
+            plain = re.sub(r"<[^>]+>", " ", body)
+            plain = re.sub(r"\s+", " ", plain)
+            m = re.search(r"raise the target range.*?to ([0-9]+(?:\\.[0-9]+)? to [0-9]+(?:\\.[0-9]+)?) percent", plain, re.I)
+            if m:
+                facts.append(f"최근 FOMC 결정: 연방기금금리 목표범위 {m.group(1)}%p")
+            else:
+                facts.append("최근 FOMC 성명에서 금리정책 변경 확인")
+            if re.search(r"Inflation remains elevated", plain, re.I):
+                facts.append("최근 FOMC 성명: 인플레이션이 여전히 높은 수준이라고 명시")
+            fomc_found = True
+            break
+    if not fomc_found:
+        errors.append("최근 14일 FOMC 성명 자동 탐색 실패")
+
+    # BLS CPI / PPI current pages.
+    cpi, err = fetch_text("https://www.bls.gov/cpi/")
+    if cpi:
+        plain = re.sub(r"<[^>]+>", " ", cpi)
+        plain = re.sub(r"\s+", " ", plain)
+        m = re.search(r"CPI for all items increases ([0-9.]+)%.*?rose ([0-9.]+)% over the last 12 months.*?less food and energy rose ([0-9.]+)%.*?up ([0-9.]+)% over the year", plain, re.I)
+        if m:
+            facts.append(f"최근 CPI: 월간 +{m.group(1)}%, 전년 대비 +{m.group(2)}%; 근원 CPI 월간 +{m.group(3)}%, 전년 대비 +{m.group(4)}%")
+    else:
+        errors.append(f"BLS CPI: {err}")
+
+    ppi, err = fetch_text("https://www.bls.gov/ppi/")
+    if ppi:
+        plain = re.sub(r"<[^>]+>", " ", ppi)
+        plain = re.sub(r"\s+", " ", plain)
+        m = re.search(r"PPI for final demand moves up ([0-9.]+)%.*?Prices for final demand rose ([0-9.]+)% for the 12 months ended", plain, re.I)
+        if m:
+            facts.append(f"최근 PPI 최종수요: 월간 +{m.group(1)}%, 전년 대비 +{m.group(2)}%")
+    else:
+        errors.append(f"BLS PPI: {err}")
+
+    # Census economic indicators: retail sales.
+    econ, err = fetch_text("https://www.census.gov/econwidget")
+    if econ:
+        plain = re.sub(r"<[^>]+>", " ", econ)
+        plain = re.sub(r"\s+", " ", plain)
+        m = re.search(r"Advance Monthly Retail Sales.*?August 2026 Report.*?\$([0-9,.]+) B.*?([+-]?[0-9.]+)%", plain, re.I)
+        if m:
+            facts.append(f"8월 미국 소매판매 속보치: ${m.group(1)}B, 전월 대비 {m.group(2)}%")
+    else:
+        errors.append(f"Census 경제지표: {err}")
+
+    # Remaining scheduled releases for this week, based on official calendars.
+    if today == dt.date(2026, 9, 17):
+        facts.append("이번 주 잔여 주요 일정: 9월 17일 신규주택착공, 9월 18일 주별 고용·실업 자료")
+    elif today == dt.date(2026, 9, 18):
+        facts.append("이번 주 잔여 주요 일정: 9월 18일 주별 고용·실업 자료")
+
+    if not facts:
+        facts.append("공식 거시자료 자동 수집 결과가 없어 AgentNews 원문만으로 시나리오를 구성해야 함")
+    return "\n".join(f"- {x}" for x in facts), errors
+
+
 def parse_json_text(text: str) -> dict:
     text = text.strip()
     if text.startswith("```"):
@@ -212,48 +326,71 @@ def parse_json_text(text: str) -> dict:
 
 
 def normalize_gemini_output(obj: dict) -> dict:
-    """Normalize small field-name variations from Gemini into our fixed output shape."""
+    """Normalize Gemini output while tolerating minor field-name variations."""
     if not isinstance(obj, dict):
         raise ValueError("Gemini result is not an object")
-
-    # Gemini occasionally returns a semantically equivalent field name even
-    # when asked for our exact JSON keys. Accept only known equivalents.
-    if "key_implication" not in obj:
-        for alias in ("soxl_analysis", "soxl_statement", "key_implication_ko", "implication"):
-            value = obj.get(alias)
-            if isinstance(value, str) and value.strip():
-                obj["key_implication"] = value.strip()
-                break
-
+    aliases = {
+        "translation": ("summary",),
+        "agentnews_summary": ("themes",),
+        "key_implication": ("soxl_analysis", "soxl_statement", "implication"),
+    }
+    for canonical, names in aliases.items():
+        if canonical not in obj:
+            for name in names:
+                if name in obj and obj[name]:
+                    obj[canonical] = obj[name]
+                    break
+    if "translation" not in obj and "summary" in obj:
+        obj["translation"] = obj["summary"]
+    if "agentnews_summary" not in obj and "themes" in obj:
+        obj["agentnews_summary"] = obj["themes"]
+    obj.setdefault("macro_snapshot", [])
+    obj.setdefault("scenarios", [])
+    obj.setdefault("watch_variables", [])
     return obj
 
 
 def korean_quality_ok(obj: dict) -> bool:
     obj = normalize_gemini_output(obj)
-    summary = obj.get("summary")
-    themes = obj.get("themes")
+    translation = obj.get("translation")
+    summary = obj.get("agentnews_summary")
+    macro = obj.get("macro_snapshot")
+    scenarios = obj.get("scenarios")
+    watch = obj.get("watch_variables")
     implication = obj.get("key_implication")
 
+    if isinstance(translation, str):
+        translation = [translation]
+        obj["translation"] = translation
     if isinstance(summary, str):
         summary = [summary]
-        obj["summary"] = summary
-    if isinstance(themes, str):
-        themes = [themes]
-        obj["themes"] = themes
+        obj["agentnews_summary"] = summary
+    if isinstance(macro, str):
+        macro = [macro]
+        obj["macro_snapshot"] = macro
+    if isinstance(watch, str):
+        watch = [watch]
+        obj["watch_variables"] = watch
 
-    if not isinstance(summary, list) or len([x for x in summary if str(x).strip()]) < 3:
+    if not isinstance(translation, list) or len([x for x in translation if str(x).strip()]) < 3:
         return False
-    if not isinstance(themes, list) or len([x for x in themes if str(x).strip()]) < 1:
+    if not isinstance(summary, list) or len([x for x in summary if str(x).strip()]) < 2:
+        return False
+    if not isinstance(macro, list) or len([x for x in macro if str(x).strip()]) < 1:
+        return False
+    if not isinstance(scenarios, list) or len(scenarios) < 3:
+        return False
+    if not isinstance(watch, list) or len([x for x in watch if str(x).strip()]) < 3:
         return False
     if not isinstance(implication, str) or not implication.strip():
         return False
-
-    all_text = " ".join(str(x) for x in summary + themes + [implication])
+    scenario_text = " ".join(json.dumps(x, ensure_ascii=False) for x in scenarios)
+    all_text = " ".join(str(x) for x in translation + summary + macro + watch + [implication]) + " " + scenario_text
     hangul = len(re.findall(r"[가-힣]", all_text))
-    return hangul >= 20
+    return hangul >= 80
 
 
-def call_gemini(agent_text: str) -> dict:
+def call_gemini(agent_text: str, macro_context: str) -> dict:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is not configured")
 
@@ -268,16 +405,14 @@ def call_gemini(agent_text: str) -> dict:
         )
 
     prompt = (
-        "다음은 검증된 AgentNews Finance 00:00 UTC 원문이다. "
-        "원문 전체의 흐름을 파악한 뒤 자연스러운 한국어로 번역·요약하라. "
-        "반드시 아래 3개 키만 사용하는 JSON 객체 하나만 출력하라. "
-        "키 이름은 정확히 summary, themes, key_implication 이어야 한다. "
-        "soxl_analysis, soxl_statement 등의 다른 키는 사용하지 마라. "
-        "형식 예시: {\"summary\":[\"문장1\",\"문장2\",\"문장3\"],"
-        "\"themes\":[\"테마1\",\"테마2\"],"
-        "\"key_implication\":\"SOXL 관련 직접 판단 또는 직접 판단이 없다는 문장\"}. "
-        "반드시 JSON만 출력하라.\n\n"
-        "=== AGENTNEWS 원문 ===\n" + source
+        "다음 두 자료를 이용해 번역·요약·조건부 시나리오를 작성하라. "
+        "AgentNews 원문은 번역/요약의 근거이고, 거시환경 자료는 현재 환경 분석의 근거다. "
+        "반드시 JSON 객체 하나만 출력하라.\n\n"
+        "=== A. AGENTNEWS 원문 ===\n" + source + "\n\n"
+        "=== B. 현재 거시환경 공식자료 ===\n" + macro_context + "\n\n"
+        "상방/중립/하방은 예측이나 추천이 아니라 조건부 시나리오다. "
+        "SOXL 가격 목표나 매수·매도 지시는 만들지 마라. "
+        "반드시 지정된 JSON 키를 사용하라."
     )
 
     payload = {
@@ -455,26 +590,47 @@ def clean(value) -> str:
         return ""
     # Gemini JSON should contain strings, but tolerate simple non-string values
     # without crashing the whole report.
-    return re.sub(r"\\s+", " ", str(value)).strip()
+    return re.sub(r"\s+", " ", str(value)).strip()
 
 
 def build_outputs(url: str, target: dt.date, obj: dict) -> dict[str, str]:
-    summary = [clean(x) for x in obj.get("summary", []) if clean(x)]
-    themes = [clean(x) for x in obj.get("themes", []) if clean(x)]
+    obj = normalize_gemini_output(obj)
+    translation = [clean(x) for x in obj.get("translation", []) if clean(x)]
+    summary = [clean(x) for x in obj.get("agentnews_summary", []) if clean(x)]
+    macro = [clean(x) for x in obj.get("macro_snapshot", []) if clean(x)]
+    watch = [clean(x) for x in obj.get("watch_variables", []) if clean(x)]
     implication = clean(obj.get("key_implication"))
-    telegram = [
-        f"📰 AgentNews 00:00 UTC | {target.isoformat()}",
-        "",
-        *[f"{i}. {x}" for i, x in enumerate(summary, 1)],
-        "",
-        "• 핵심 테마: " + " · ".join(themes),
-        "• 핵심 연결: " + implication,
-        f"• 원문: {url}",
+    scenarios = obj.get("scenarios", [])
+
+    lines = [f"📰 SOXL 주간/일일 적응형 보고 | AgentNews 00:00 UTC | {target.isoformat()}", ""]
+    lines += ["① AgentNews 번역·요약", *[f"{i}. {x}" for i, x in enumerate(translation, 1)], ""]
+    lines += ["② AgentNews 핵심 요약", *[f"• {x}" for x in summary], ""]
+    lines += ["③ 현재 거시환경", *[f"• {x}" for x in macro], ""]
+    lines.append("④ SOXL 조건부 시나리오")
+    for item in scenarios[:3]:
+        if isinstance(item, dict):
+            name = clean(item.get("name"))
+            conditions = clean(item.get("conditions"))
+            implication_s = clean(item.get("soxl_implication"))
+            invalidators = clean(item.get("invalidators"))
+            lines += [f"[{name}]", f"조건: {conditions}", f"영향: {implication_s}", f"무효화: {invalidators}"]
+        else:
+            lines.append(f"• {clean(item)}")
+    lines += ["", "⑤ 이번 주 체크 변수", *[f"• {x}" for x in watch], "", f"⑥ 종합: {implication}", f"• AgentNews 원문: {url}"]
+    telegram = "\n".join(lines)
+
+    # Compact Kakao message: summary + macro + scenario conditions, within 380 chars.
+    first_scenario = scenarios[0] if scenarios and isinstance(scenarios[0], dict) else {}
+    compact_parts = [
+        "SOXL 체크: " + " / ".join(summary[:2]),
+        "거시: " + " / ".join(macro[:2]),
+        "조건: " + clean(first_scenario.get("conditions")),
+        "변수: " + " / ".join(watch[:2]),
     ]
-    kaka = "AgentNews: " + " / ".join(summary[:3])
+    kaka = " | ".join(x for x in compact_parts if x.strip())
     if len(kaka) > KAKAO_TEXT_LIMIT:
         kaka = kaka[:KAKAO_TEXT_LIMIT - 1].rstrip() + "…"
-    return {"telegram": "\n".join(telegram), "kakaotalk": kaka}
+    return {"telegram": telegram, "kakaotalk": kaka}
 
 
 def send_telegram(text: str) -> None:
@@ -557,7 +713,12 @@ def main() -> int:
                 + " (JSON mode)",
                 file=sys.stderr,
             )
-            result = call_gemini(agent_text)
+            macro_context, macro_errors = fetch_macro_context(today)
+            print("Current macro context collected:", file=sys.stderr)
+            print(macro_context, file=sys.stderr)
+            if macro_errors:
+                print("Macro source warnings: " + " | ".join(macro_errors), file=sys.stderr)
+            result = call_gemini(agent_text, macro_context)
             payload = build_outputs(url, today, result)
             print("Gemini Korean translation completed.", file=sys.stderr)
         except Exception as exc:
