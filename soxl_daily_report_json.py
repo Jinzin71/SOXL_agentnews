@@ -449,10 +449,19 @@ def call_gemini(agent_text: str) -> dict:
     )
 
 
+def clean(value) -> str:
+    """Safely normalize a Gemini output value for notification text."""
+    if value is None:
+        return ""
+    # Gemini JSON should contain strings, but tolerate simple non-string values
+    # without crashing the whole report.
+    return re.sub(r"\\s+", " ", str(value)).strip()
+
+
 def build_outputs(url: str, target: dt.date, obj: dict) -> dict[str, str]:
-    summary = [clean(x) for x in obj["summary"] if clean(x)]
-    themes = [clean(x) for x in obj["themes"] if clean(x)]
-    implication = clean(obj["key_implication"])
+    summary = [clean(x) for x in obj.get("summary", []) if clean(x)]
+    themes = [clean(x) for x in obj.get("themes", []) if clean(x)]
+    implication = clean(obj.get("key_implication"))
     telegram = [
         f"📰 AgentNews 00:00 UTC | {target.isoformat()}",
         "",
