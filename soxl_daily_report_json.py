@@ -55,7 +55,6 @@ SCHEMA = {
         "key_implication": {"type": "string"},
     },
     "required": ["summary", "themes", "key_implication"],
-    "additionalProperties": False,
 }
 
 SYSTEM_PROMPT = """
@@ -230,9 +229,10 @@ def call_gemini(agent_text: str) -> dict:
     payload = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"parts": [{"text": prompt}]}],
+        # JSON mode만 사용합니다. responseSchema는 이 REST endpoint에서
+        # 일부 JSON-Schema 필드가 거부되는 호환성 문제를 피하기 위해 사용하지 않습니다.
         "generationConfig": {
             "responseMimeType": "application/json",
-            "responseSchema": SCHEMA,
         },
     }
     r = requests.post(
@@ -355,7 +355,7 @@ def main() -> int:
         cache.mkdir(exist_ok=True)
         (cache / f"agentnews_{today.isoformat()}_00.md").write_text(agent_text, encoding="utf-8")
         try:
-            print(f"Gemini translation: {GEMINI_MODEL}", file=sys.stderr)
+            print(f"Gemini translation: {GEMINI_MODEL} (JSON mode)", file=sys.stderr)
             result = call_gemini(agent_text)
             payload = build_outputs(url, today, result)
             print("Gemini Korean translation completed.", file=sys.stderr)
