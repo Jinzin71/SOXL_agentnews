@@ -29,9 +29,28 @@ AGENTNEWS_BASE = "https://agentnews.md"
 KST = dt.timezone(dt.timedelta(hours=9))
 UTC = dt.timezone.utc
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip()
+# Gemini model fallback order. The environment variable is a comma-separated list.
+# Example:
+# GEMINI_MODELS=gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-pro
+GEMINI_MODELS = [
+    x.strip()
+    for x in os.environ.get(
+        "GEMINI_MODELS",
+        "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-pro",
+    ).split(",")
+    if x.strip()
+]
+# Backward compatibility: if only GEMINI_MODEL is configured, use it as the first model.
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
+if GEMINI_MODEL:
+    GEMINI_MODELS = [GEMINI_MODEL] + [m for m in GEMINI_MODELS if m != GEMINI_MODEL]
+
 AI_TIMEOUT_SECONDS = int(os.environ.get("AI_TRANSLATION_TIMEOUT", "60"))
 AI_MAX_INPUT_CHARS = int(os.environ.get("AI_TRANSLATION_MAX_INPUT_CHARS", "100000"))
+# Retries PER model before moving to the next fallback model.
+GEMINI_MAX_RETRIES = int(os.environ.get("GEMINI_MAX_RETRIES", "2"))
+GEMINI_RETRY_BASE_SECONDS = int(os.environ.get("GEMINI_RETRY_BASE_SECONDS", "30"))
+GEMINI_RETRY_MAX_SECONDS = int(os.environ.get("GEMINI_RETRY_MAX_SECONDS", "180"))
 KAKAO_TEXT_LIMIT = 380
 TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
 KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
@@ -216,50 +235,184 @@ def korean_quality_ok(obj: dict) -> bool:
 def call_gemini(agent_text: str) -> dict:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is not configured")
+
+    if not GEMINI_MODELS:
+        raise RuntimeError("No Gemini models are configured")
+
     source = agent_text[:AI_MAX_INPUT_CHARS]
     if len(agent_text) > AI_MAX_INPUT_CHARS:
-        source += "\n\n[원문이 입력 길이 제한으로 잘렸음. 잘린 부분의 내용을 추측하지 말 것.]"
+        source += (
+            "\n\n[원문이 입력 길이 제한으로 잘렸음. "
+            "잘린 부분의 내용을 추측하지 말 것.]"
+        )
+
     prompt = (
         "다음은 검증된 AgentNews Finance 00:00 UTC 원문이다. "
         "원문 전체의 흐름을 파악한 뒤 자연스러운 한국어로 번역·요약하라. "
         "반드시 JSON만 출력하라.\n\n"
         "=== AGENTNEWS 원문 ===\n" + source
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{quote(GEMINI_MODEL, safe='')}:generateContent"
+
     payload = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"parts": [{"text": prompt}]}],
-        # JSON mode만 사용합니다. responseSchema는 이 REST endpoint에서
-        # 일부 JSON-Schema 필드가 거부되는 호환성 문제를 피하기 위해 사용하지 않습니다.
+        # JSON mode만 사용합니다. responseSchema는 호환성 문제를 피하기 위해
+        # 사용하지 않고, 아래의 로컬 JSON/한국어 품질 검증을 적용합니다.
         "generationConfig": {
             "responseMimeType": "application/json",
         },
     }
-    r = requests.post(
-        url,
-        params={"key": GEMINI_API_KEY},
-        headers={"Content-Type": "application/json"},
-        json=payload,
-        timeout=AI_TIMEOUT_SECONDS,
+
+    retryable_statuses = {429, 500, 502, 503, 504}
+    model_errors = []
+
+    # 모델별로 최대 GEMINI_MAX_RETRIES회 시도한 뒤 다음 모델로 fallback.
+    for model_index, model in enumerate(GEMINI_MODELS, start=1):
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{quote(model, safe='')}:generateContent"
+        )
+        max_attempts = max(GEMINI_MAX_RETRIES, 1)
+        last_error = None
+
+        print(
+            f"Gemini model {model_index}/{len(GEMINI_MODELS)}: {model}",
+            file=sys.stderr,
+        )
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                r = requests.post(
+                    url,
+                    params={"key": GEMINI_API_KEY},
+                    headers={"Content-Type": "application/json"},
+                    json=payload,
+                    timeout=AI_TIMEOUT_SECONDS,
+                )
+            except requests.RequestException as exc:
+                last_error = exc
+                if attempt >= max_attempts:
+                    model_errors.append(f"{model}: network error: {exc}")
+                    break
+
+                wait_s = min(
+                    GEMINI_RETRY_MAX_SECONDS,
+                    GEMINI_RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
+                )
+                print(
+                    f"Gemini {model} request error "
+                    f"(attempt {attempt}/{max_attempts}); retry in {wait_s}s: {exc}",
+                    file=sys.stderr,
+                )
+                time.sleep(wait_s)
+                continue
+
+            if r.ok:
+                try:
+                    data = r.json()
+                except ValueError as exc:
+                    last_error = exc
+                    model_errors.append(f"{model}: invalid JSON HTTP response: {exc}")
+                    break
+
+                try:
+                    candidates = data.get("candidates") or []
+                    if not candidates:
+                        feedback = data.get("promptFeedback") or {}
+                        raise RuntimeError(
+                            f"Gemini returned no candidates; promptFeedback={feedback}"
+                        )
+
+                    candidate = candidates[0]
+                    finish_reason = candidate.get("finishReason")
+                    parts = (candidate.get("content") or {}).get("parts") or []
+                    response_text = "\n".join(
+                        str(part.get("text", ""))
+                        for part in parts
+                        if isinstance(part, dict) and part.get("text")
+                    ).strip()
+
+                    if not response_text:
+                        raise RuntimeError(
+                            "Gemini returned no text; "
+                            f"finishReason={finish_reason}; "
+                            f"candidate={str(candidate)[:1000]}"
+                        )
+
+                    obj = parse_json_text(response_text)
+                    if not korean_quality_ok(obj):
+                        raise ValueError(
+                            "Gemini response failed Korean-language quality check: "
+                            f"{str(obj)[:1500]}"
+                        )
+
+                    print(
+                        f"Gemini translation succeeded with {model}.",
+                        file=sys.stderr,
+                    )
+                    return obj
+
+                except Exception as exc:
+                    # A syntactically valid API response can still be unusable.
+                    # Try the next model rather than sending a bad report.
+                    model_errors.append(f"{model}: response validation: {exc}")
+                    print(
+                        f"Gemini {model} response unusable: "
+                        f"{type(exc).__name__}: {exc}; trying fallback model.",
+                        file=sys.stderr,
+                    )
+                    break
+
+            detail = r.text[:1200].replace("\n", " ")
+            status = r.status_code
+            last_error = f"HTTP {status}: {detail}"
+
+            if status not in retryable_statuses:
+                # 400/401/403/404 etc. are not transient; move immediately to
+                # the next configured model instead of wasting retry time.
+                model_errors.append(f"{model}: HTTP {status}: {detail}")
+                print(
+                    f"Gemini {model} HTTP {status}; trying fallback model.",
+                    file=sys.stderr,
+                )
+                break
+
+            if attempt >= max_attempts:
+                model_errors.append(f"{model}: HTTP {status}: {detail}")
+                print(
+                    f"Gemini {model} HTTP {status} after "
+                    f"{attempt}/{max_attempts} attempts; trying fallback model.",
+                    file=sys.stderr,
+                )
+                break
+
+            retry_after = r.headers.get("Retry-After", "")
+            try:
+                wait_s = max(1, int(float(retry_after))) if retry_after else 0
+            except ValueError:
+                wait_s = 0
+
+            if not wait_s:
+                wait_s = min(
+                    GEMINI_RETRY_MAX_SECONDS,
+                    GEMINI_RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
+                )
+
+            print(
+                f"Gemini {model} HTTP {status} "
+                f"(attempt {attempt}/{max_attempts}); "
+                f"retry in {wait_s}s: {detail}",
+                file=sys.stderr,
+            )
+            time.sleep(wait_s)
+
+        # Do not continue retrying a model after it has failed validation or
+        # exhausted its transient-error retries.
+
+    raise RuntimeError(
+        "All configured Gemini models failed. "
+        + " | ".join(model_errors)
     )
-    if not r.ok:
-        detail = r.text[:1200].replace("\n", " ")
-        raise RuntimeError(f"Gemini HTTP {r.status_code}: {detail}")
-    data = r.json()
-    candidates = data.get("candidates") or []
-    if not candidates:
-        feedback = data.get("promptFeedback") or {}
-        raise RuntimeError(f"Gemini returned no candidates; promptFeedback={feedback}")
-    candidate = candidates[0]
-    finish_reason = candidate.get("finishReason")
-    parts = (candidate.get("content") or {}).get("parts") or []
-    text = "\n".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")).strip()
-    if not text:
-        raise RuntimeError(f"Gemini returned no text; finishReason={finish_reason}; candidate={str(candidate)[:1000]}")
-    obj = parse_json_text(text)
-    if not korean_quality_ok(obj):
-        raise ValueError(f"Gemini response failed Korean-language quality check: {str(obj)[:1500]}")
-    return obj
 
 
 def build_outputs(url: str, target: dt.date, obj: dict) -> dict[str, str]:
@@ -355,7 +508,12 @@ def main() -> int:
         cache.mkdir(exist_ok=True)
         (cache / f"agentnews_{today.isoformat()}_00.md").write_text(agent_text, encoding="utf-8")
         try:
-            print(f"Gemini translation: {GEMINI_MODEL} (JSON mode)", file=sys.stderr)
+            print(
+                "Gemini translation fallback order: "
+                + " -> ".join(GEMINI_MODELS)
+                + " (JSON mode)",
+                file=sys.stderr,
+            )
             result = call_gemini(agent_text)
             payload = build_outputs(url, today, result)
             print("Gemini Korean translation completed.", file=sys.stderr)
