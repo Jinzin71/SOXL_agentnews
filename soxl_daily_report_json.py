@@ -31,12 +31,12 @@ UTC = dt.timezone.utc
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 # Gemini model fallback order. The environment variable is a comma-separated list.
 # Example:
-# GEMINI_MODELS=gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-pro
+# GEMINI_MODELS=gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-pro-preview
 GEMINI_MODELS = [
     x.strip()
     for x in os.environ.get(
         "GEMINI_MODELS",
-        "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-pro",
+        "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-pro-preview",
     ).split(",")
     if x.strip()
 ]
@@ -211,22 +211,43 @@ def parse_json_text(text: str) -> dict:
     return obj
 
 
+def normalize_gemini_output(obj: dict) -> dict:
+    """Normalize small field-name variations from Gemini into our fixed output shape."""
+    if not isinstance(obj, dict):
+        raise ValueError("Gemini result is not an object")
+
+    # Gemini occasionally returns a semantically equivalent field name even
+    # when asked for our exact JSON keys. Accept only known equivalents.
+    if "key_implication" not in obj:
+        for alias in ("soxl_analysis", "soxl_statement", "key_implication_ko", "implication"):
+            value = obj.get(alias)
+            if isinstance(value, str) and value.strip():
+                obj["key_implication"] = value.strip()
+                break
+
+    return obj
+
+
 def korean_quality_ok(obj: dict) -> bool:
+    obj = normalize_gemini_output(obj)
     summary = obj.get("summary")
     themes = obj.get("themes")
     implication = obj.get("key_implication")
+
     if isinstance(summary, str):
         summary = [summary]
         obj["summary"] = summary
     if isinstance(themes, str):
         themes = [themes]
         obj["themes"] = themes
+
     if not isinstance(summary, list) or len([x for x in summary if str(x).strip()]) < 3:
         return False
     if not isinstance(themes, list) or len([x for x in themes if str(x).strip()]) < 1:
         return False
     if not isinstance(implication, str) or not implication.strip():
         return False
+
     all_text = " ".join(str(x) for x in summary + themes + [implication])
     hangul = len(re.findall(r"[가-힣]", all_text))
     return hangul >= 20
@@ -249,6 +270,12 @@ def call_gemini(agent_text: str) -> dict:
     prompt = (
         "다음은 검증된 AgentNews Finance 00:00 UTC 원문이다. "
         "원문 전체의 흐름을 파악한 뒤 자연스러운 한국어로 번역·요약하라. "
+        "반드시 아래 3개 키만 사용하는 JSON 객체 하나만 출력하라. "
+        "키 이름은 정확히 summary, themes, key_implication 이어야 한다. "
+        "soxl_analysis, soxl_statement 등의 다른 키는 사용하지 마라. "
+        "형식 예시: {\"summary\":[\"문장1\",\"문장2\",\"문장3\"],"
+        "\"themes\":[\"테마1\",\"테마2\"],"
+        "\"key_implication\":\"SOXL 관련 직접 판단 또는 직접 판단이 없다는 문장\"}. "
         "반드시 JSON만 출력하라.\n\n"
         "=== AGENTNEWS 원문 ===\n" + source
     )
@@ -267,7 +294,13 @@ def call_gemini(agent_text: str) -> dict:
     model_errors = []
 
     # 모델별로 최대 GEMINI_MAX_RETRIES회 시도한 뒤 다음 모델로 fallback.
-    for model_index, model in enumerate(GEMINI_MODELS, start=1):
+    for model_index, configured_model in enumerate(GEMINI_MODELS, start=1):
+        # Friendly alias -> actual Gemini API endpoint ID.
+        model = (
+            "gemini-3.1-pro-preview"
+            if configured_model == "gemini-3.1-pro"
+            else configured_model
+        )
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{quote(model, safe='')}:generateContent"
@@ -340,6 +373,7 @@ def call_gemini(agent_text: str) -> dict:
                         )
 
                     obj = parse_json_text(response_text)
+                    obj = normalize_gemini_output(obj)
                     if not korean_quality_ok(obj):
                         raise ValueError(
                             "Gemini response failed Korean-language quality check: "
