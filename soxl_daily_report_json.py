@@ -594,6 +594,11 @@ def clean(value) -> str:
 
 
 def build_outputs(url: str, target: dt.date, obj: dict) -> dict[str, str]:
+    """
+    Notification formatting:
+    - Telegram: compact numbered sections + emoji + deliberate line breaks.
+    - KakaoTalk: highly compressed 380-char summary with line breaks.
+    """
     obj = normalize_gemini_output(obj)
     translation = [clean(x) for x in obj.get("translation", []) if clean(x)]
     summary = [clean(x) for x in obj.get("agentnews_summary", []) if clean(x)]
@@ -602,34 +607,90 @@ def build_outputs(url: str, target: dt.date, obj: dict) -> dict[str, str]:
     implication = clean(obj.get("key_implication"))
     scenarios = obj.get("scenarios", [])
 
-    lines = [f"📰 SOXL 주간/일일 적응형 보고 | AgentNews 00:00 UTC | {target.isoformat()}", ""]
-    lines += ["① AgentNews 번역·요약", *[f"{i}. {x}" for i, x in enumerate(translation, 1)], ""]
-    lines += ["② AgentNews 핵심 요약", *[f"• {x}" for x in summary], ""]
-    lines += ["③ 현재 거시환경", *[f"• {x}" for x in macro], ""]
-    lines.append("④ SOXL 조건부 시나리오")
-    for item in scenarios[:3]:
+    # Telegram: keep the original information architecture but compress prose.
+    lines = [
+        f"📰 SOXL 주간/일일 보고 | {target.isoformat()}",
+        "━━━━━━━━━━━━━━",
+        "1️⃣ 🗞️ AgentNews 핵심",
+    ]
+
+    # Prefer the separately generated AgentNews summary. Fall back to translation
+    # if a model returns too few summary bullets.
+    agent_points = summary[:5] if summary else translation[:5]
+    for i, x in enumerate(agent_points, 1):
+        lines.append(f"{i}. {x}")
+
+    lines += ["", "2️⃣ 🌐 현재 거시환경"]
+    for i, x in enumerate(macro[:5], 1):
+        lines.append(f"{i}. {x}")
+
+    lines += ["", "3️⃣ 📈 SOXL 조건부 시나리오"]
+    scenario_icons = ["🟢", "🟡", "🔴"]
+    for i, item in enumerate(scenarios[:3], 1):
+        icon = scenario_icons[i - 1]
         if isinstance(item, dict):
-            name = clean(item.get("name"))
+            name = clean(item.get("name")) or ("상방" if i == 1 else "중립" if i == 2 else "하방")
             conditions = clean(item.get("conditions"))
             implication_s = clean(item.get("soxl_implication"))
             invalidators = clean(item.get("invalidators"))
-            lines += [f"[{name}]", f"조건: {conditions}", f"영향: {implication_s}", f"무효화: {invalidators}"]
+            lines.append(f"{icon} {i}. {name}")
+            if conditions:
+                lines.append(f"   ▸ 조건: {conditions}")
+            if implication_s:
+                lines.append(f"   ▸ 영향: {implication_s}")
+            if invalidators:
+                lines.append(f"   ▸ 무효: {invalidators}")
         else:
-            lines.append(f"• {clean(item)}")
-    lines += ["", "⑤ 이번 주 체크 변수", *[f"• {x}" for x in watch], "", f"⑥ 종합: {implication}", f"• AgentNews 원문: {url}"]
+            lines.append(f"{icon} {i}. {clean(item)}")
+
+    lines += ["", "4️⃣ 👀 이번 주 체크 변수"]
+    for i, x in enumerate(watch[:8], 1):
+        lines.append(f"{i}. {x}")
+
+    if implication:
+        lines += ["", f"🎯 종합: {implication}"]
+
+    lines += ["", f"🔗 원문: {url}"]
     telegram = "\n".join(lines)
 
-    # Compact Kakao message: summary + macro + scenario conditions, within 380 chars.
-    first_scenario = scenarios[0] if scenarios and isinstance(scenarios[0], dict) else {}
-    compact_parts = [
-        "SOXL 체크: " + " / ".join(summary[:2]),
-        "거시: " + " / ".join(macro[:2]),
-        "조건: " + clean(first_scenario.get("conditions")),
-        "변수: " + " / ".join(watch[:2]),
+    # KakaoTalk: compact, readable, <=380 chars.
+    # Use short labels and line breaks rather than one long pipe-delimited line.
+    s1 = summary[0] if summary else (translation[0] if translation else "")
+    s2 = summary[1] if len(summary) > 1 else (translation[1] if len(translation) > 1 else "")
+    m1 = macro[0] if macro else ""
+    m2 = macro[1] if len(macro) > 1 else ""
+    first = scenarios[0] if scenarios and isinstance(scenarios[0], dict) else {}
+    second = scenarios[1] if len(scenarios) > 1 and isinstance(scenarios[1], dict) else {}
+    third = scenarios[2] if len(scenarios) > 2 and isinstance(scenarios[2], dict) else {}
+    w1 = watch[0] if watch else ""
+    w2 = watch[1] if len(watch) > 1 else ""
+
+    kaka_lines = [
+        f"📰 SOXL | {target.isoformat()}",
+        f"1️⃣ 🗞️ {s1}",
+        f"2️⃣ 🗞️ {s2}",
+        f"3️⃣ 🌐 {m1}",
+        f"   {m2}",
+        f"4️⃣ 📈 🟢{clean(first.get('conditions'))}",
+        f"   🟡{clean(second.get('conditions'))}",
+        f"   🔴{clean(third.get('conditions'))}",
+        f"5️⃣ 👀 {w1}",
+        f"   {w2}",
     ]
-    kaka = " | ".join(x for x in compact_parts if x.strip())
+    kaka = "\n".join(x for x in kaka_lines if x.strip())
+
+    # Hard limit with line-aware truncation to preserve readability.
     if len(kaka) > KAKAO_TEXT_LIMIT:
-        kaka = kaka[:KAKAO_TEXT_LIMIT - 1].rstrip() + "…"
+        kept = []
+        used = 0
+        for line in kaka.splitlines():
+            extra = len(line) + (1 if kept else 0)
+            if used + extra > KAKAO_TEXT_LIMIT - 1:
+                break
+            kept.append(line)
+            used += extra
+        kaka = "\n".join(kept).rstrip() + "…"
+
     return {"telegram": telegram, "kakaotalk": kaka}
 
 
