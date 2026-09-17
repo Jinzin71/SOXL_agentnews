@@ -2452,8 +2452,9 @@ def build_json_report(
 
 def already_sent_today_via_github_actions(now_utc: dt.datetime) -> bool:
     """
-    True if an earlier run of this same GitHub Actions workflow already
-    completed successfully today (UTC calendar date).
+    True if an earlier scheduled run of this same GitHub Actions workflow
+    already completed successfully today (UTC calendar date). Manual
+    workflow_dispatch runs bypass this guard and always publish.
 
     The workflow schedules two triggers (00:30 and 01:45 UTC) because
     GitHub's own docs note that scheduled runs "can be delayed... [or]
@@ -2470,6 +2471,14 @@ def already_sent_today_via_github_actions(now_utc: dt.datetime) -> bool:
     repo = os.environ.get("GITHUB_REPOSITORY")
     workflow_name = os.environ.get("GITHUB_WORKFLOW")
     current_run_id = os.environ.get("GITHUB_RUN_ID")
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower()
+
+    # Manual "Run workflow" executions are explicit user requests.
+    # They must ALWAYS publish, even if today's scheduled run already
+    # published successfully, so bypass the scheduled duplicate guard.
+    if event_name == "workflow_dispatch":
+        print("Manual workflow_dispatch run detected; bypassing duplicate-send guard.")
+        return False
 
     if not (token and repo and workflow_name and current_run_id):
         return False
