@@ -29,7 +29,7 @@ AGENTNEWS_BASE = "https://agentnews.md"
 KST = dt.timezone(dt.timedelta(hours=9))
 UTC = dt.timezone.utc
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip()
 AI_TIMEOUT_SECONDS = int(os.environ.get("AI_TRANSLATION_TIMEOUT", "60"))
 AI_MAX_INPUT_CHARS = int(os.environ.get("AI_TRANSLATION_MAX_INPUT_CHARS", "100000"))
 KAKAO_TEXT_LIMIT = 380
@@ -233,7 +233,6 @@ def call_gemini(agent_text: str) -> dict:
         "generationConfig": {
             "responseMimeType": "application/json",
             "responseSchema": SCHEMA,
-            "temperature": 0.1,
         },
     }
     r = requests.post(
