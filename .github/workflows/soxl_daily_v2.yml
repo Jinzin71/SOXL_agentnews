@@ -58,6 +58,9 @@ jobs:
 
       - name: Run SOXL report
         env:
+          # Scheduled runs use the Actions API duplicate guard so the two
+          # cron triggers do not double-send. Manual workflow_dispatch
+          # runs bypass that guard and ALWAYS publish.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
