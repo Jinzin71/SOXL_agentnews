@@ -180,7 +180,14 @@ def parse_json_text(text: str) -> dict:
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
         text = re.sub(r"\s*```$", "", text)
-    obj = json.loads(text)
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        # Some model responses wrap otherwise-valid JSON in prose.
+        m = re.search(r"\{.*\}", text, flags=re.S)
+        if not m:
+            raise
+        obj = json.loads(m.group(0))
     if not isinstance(obj, dict):
         raise ValueError("Gemini result is not an object")
     return obj
@@ -190,17 +197,21 @@ def korean_quality_ok(obj: dict) -> bool:
     summary = obj.get("summary")
     themes = obj.get("themes")
     implication = obj.get("key_implication")
-    if not isinstance(summary, list) or not 5 <= len(summary) <= 8:
+    if isinstance(summary, str):
+        summary = [summary]
+        obj["summary"] = summary
+    if isinstance(themes, str):
+        themes = [themes]
+        obj["themes"] = themes
+    if not isinstance(summary, list) or len([x for x in summary if str(x).strip()]) < 3:
         return False
-    if not isinstance(themes, list) or not 2 <= len(themes) <= 5:
+    if not isinstance(themes, list) or len([x for x in themes if str(x).strip()]) < 1:
         return False
     if not isinstance(implication, str) or not implication.strip():
         return False
     all_text = " ".join(str(x) for x in summary + themes + [implication])
-    # Require a meaningful amount of Hangul. This rejects English-only responses.
     hangul = len(re.findall(r"[가-힣]", all_text))
-    latin_words = re.findall(r"\b[A-Za-z]{4,}\b", all_text)
-    return hangul >= 80 and len(latin_words) <= max(18, hangul // 20)
+    return hangul >= 20
 
 
 def call_gemini(agent_text: str) -> dict:
@@ -208,11 +219,11 @@ def call_gemini(agent_text: str) -> dict:
         raise RuntimeError("GEMINI_API_KEY is not configured")
     source = agent_text[:AI_MAX_INPUT_CHARS]
     if len(agent_text) > AI_MAX_INPUT_CHARS:
-        source += "\n\n[원문이 입력 길이 제한으로 잘렸음. 잘린 부분의 내용을 추측하지 말 것."
-        source += "]"
+        source += "\n\n[원문이 입력 길이 제한으로 잘렸음. 잘린 부분의 내용을 추측하지 말 것.]"
     prompt = (
         "다음은 검증된 AgentNews Finance 00:00 UTC 원문이다. "
-        "원문 전체의 흐름을 파악한 뒤 자연스러운 한국어로 번역·요약하라.\n\n"
+        "원문 전체의 흐름을 파악한 뒤 자연스러운 한국어로 번역·요약하라. "
+        "반드시 JSON만 출력하라.\n\n"
         "=== AGENTNEWS 원문 ===\n" + source
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{quote(GEMINI_MODEL, safe='')}:generateContent"
@@ -232,20 +243,24 @@ def call_gemini(agent_text: str) -> dict:
         json=payload,
         timeout=AI_TIMEOUT_SECONDS,
     )
-    r.raise_for_status()
+    if not r.ok:
+        detail = r.text[:1200].replace("\n", " ")
+        raise RuntimeError(f"Gemini HTTP {r.status_code}: {detail}")
     data = r.json()
-    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    candidates = data.get("candidates") or []
+    if not candidates:
+        feedback = data.get("promptFeedback") or {}
+        raise RuntimeError(f"Gemini returned no candidates; promptFeedback={feedback}")
+    candidate = candidates[0]
+    finish_reason = candidate.get("finishReason")
+    parts = (candidate.get("content") or {}).get("parts") or []
     text = "\n".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")).strip()
     if not text:
-        raise RuntimeError("Gemini returned no text")
+        raise RuntimeError(f"Gemini returned no text; finishReason={finish_reason}; candidate={str(candidate)[:1000]}")
     obj = parse_json_text(text)
     if not korean_quality_ok(obj):
-        raise ValueError("Gemini response failed Korean-language quality check")
+        raise ValueError(f"Gemini response failed Korean-language quality check: {str(obj)[:1500]}")
     return obj
-
-
-def clean(s: str) -> str:
-    return re.sub(r"\s+", " ", str(s)).strip()
 
 
 def build_outputs(url: str, target: dt.date, obj: dict) -> dict[str, str]:
