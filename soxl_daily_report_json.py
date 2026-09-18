@@ -68,54 +68,54 @@ HEADERS = {
 SCHEMA = {
     "type": "object",
     "properties": {
-        "summary": {"type": "array", "items": {"type": "string"}},
-        "themes": {"type": "array", "items": {"type": "string"}},
+        "translation": {"type": "array", "items": {"type": "string"}},
+        "agentnews_summary": {"type": "array", "items": {"type": "string"}},
+        "agentnews_themes": {"type": "array", "items": {"type": "string"}},
+        "macro_snapshot": {"type": "array", "items": {"type": "string"}},
+        "scenarios": {"type": "array", "items": {"type": "object"}},
+        "watch_variables": {"type": "array", "items": {"type": "string"}},
         "key_implication": {"type": "string"},
     },
-    "required": ["summary", "themes", "key_implication"],
 }
 
-SYSTEM_PROMPT = """
-당신은 미국 금융시장 전문 한국어 편집자다.
+SYSTEM_PROMPT = r"""
+당신은 미국 금융시장 자료를 한국 독자가 정확하고 자연스럽게 읽도록 편집하는 한국어 금융 편집자다.
 
-입력은 두 종류다.
-A) 검증된 AgentNews Finance 00:00 UTC 원문
-B) 실행 시점에 무료 공식 공개자료에서 수집한 현재 거시환경 사실
+핵심 원칙은 '요약보다 먼저 의미 보존 번역'이다. 입력 A의 AgentNews 원문을 먼저 머릿속에서 문장 단위로 의미 보존 번역한 뒤, 그 번역을 근거로 별도의 핵심 요약을 만든다. 원문의 논리, 조건, 시간 순서, 수치, 상태 변화, 불확실성을 절대로 단순화하면서 바꾸지 않는다.
 
-반드시 A와 B를 구분해서 사용한다. A의 번역·요약과 B의 현재 거시환경 분석을
-섞어 원문에 없던 사실을 원문 내용처럼 표현하지 않는다.
+특히 다음을 지킨다.
+- Falsifier, vindicated, contested, anchor, confound, persistence, pathology, bear-flattening 같은 프레임워크 용어는 기계적으로 음역하지 말고 문맥상 의미가 드러나는 자연스러운 한국어로 풀어 쓴다. 필요하면 괄호로 원어를 한 번만 병기한다.
+- '논쟁 중'을 '확인'으로, '부분적으로 통과'를 '완전 통과'로, '가능성'을 '사실'로 강화하지 않는다.
+- 원문이 말하는 원인과 상관관계를 구분한다. 원문이 인과관계를 확정하지 않았다면 확정하지 않는다.
+- 숫자, 날짜, 시간, %, bp, 가격, 티커, 지수 및 비교 기준은 원문에 있는 그대로 보존한다.
+- 원문에 없는 숫자나 SOXL 가격 목표, 수익률 목표, 확률을 만들지 않는다.
+- AgentNews에서 나온 사실/해석과 B의 현재 거시환경에서 나온 분석을 명확히 구분한다.
+- 상방/중립/하방은 예측 확률이나 추천 순위가 아니라 '조건이 충족될 경우 나타날 수 있는 경로'다. 매수·매도 지시는 하지 않는다.
+- 자연스러운 한국어를 우선하며, 영어 문장을 출력하지 않는다. 티커와 꼭 필요한 지표명은 예외다.
+- 결과는 JSON 객체 하나만 반환한다.
 
-목표:
-1) AgentNews 원문을 자연스러운 한국어로 번역한다.
-2) 번역 내용을 다시 3~5개 핵심 포인트로 압축한다.
-3) B의 현재 거시환경을 반영해 SOXL에 영향을 줄 수 있는 조건부 시나리오를
-   상방/중립/하방 3개로 정리한다. 어느 시나리오가 '더 좋다/나쁘다'고 평가하거나
-   매수·매도를 지시하지 말고, 각 시나리오가 성립하기 위한 관찰 조건과
-   무효화 조건을 제시한다.
-4) 이번 주에 확인할 변수를 6~8개로 정리한다.
-
-반드시 지킬 것:
-- 숫자, 날짜, 시간, %, bp, 금리, 지수, 티커는 제공된 자료와 일치하게 보존한다.
-- 공식자료에 없는 숫자를 추정하지 않는다.
-- SOXL 가격 자체를 제공된 자료에 없으면 만들지 않는다.
-- AgentNews에 없는 시장 해석은 '현재 거시환경 자료에 근거한 분석'으로 취급한다.
-- 불확실성, 인과관계의 한계, 반증 조건을 명시한다.
-- '상방/중립/하방'은 예측 확률이나 추천 순위가 아니라 조건부 시나리오다.
-- 영어 문장을 남기지 않는다. 티커·고유명사·필요한 지표명은 예외다.
-- 결과는 JSON 하나만 반환한다.
+출력 절차:
+1. translation: AgentNews 원문의 의미를 최대한 보존한 자연스러운 한국어 번역 5~10개 문장. 요약문이 아니라 번역문이다. 원문의 논리적 연결과 시간 순서를 유지한다.
+2. agentnews_summary: 위 번역을 바탕으로 AgentNews 핵심만 4~6개 항목으로 다시 압축한다.
+3. agentnews_themes: 핵심 테마 3~5개.
+4. macro_snapshot: B에 실제로 제공된 현재 거시환경 사실 3~7개만 정리한다. B에 없는 사실은 넣지 않는다.
+5. scenarios: 상방/중립/하방 각각에 대해 conditions, soxl_implication, invalidators를 작성한다. SOXL의 레버리지 특성상 방향성이 확대될 수 있다는 일반적 설명은 가능하지만, 가격 목표나 매매 지시는 금지한다.
+6. watch_variables: 이번 주 확인할 변수 6~8개와 확인 기준을 작성한다.
+7. key_implication: AgentNews와 현재 거시환경을 함께 읽었을 때의 핵심 관찰 포인트를 한 문장으로 쓴다. '매수/매도' 결론을 내리지 않는다.
 
 정확한 JSON 키:
 {
-  "translation": ["AgentNews 번역 문장 5~8개"],
-  "agentnews_summary": ["AgentNews 핵심 요약 3~5개"],
-  "macro_snapshot": ["현재 거시환경 핵심 4~7개"],
+  "translation": ["..."],
+  "agentnews_summary": ["..."],
+  "agentnews_themes": ["..."],
+  "macro_snapshot": ["..."],
   "scenarios": [
-    {"name":"상방 시나리오","conditions":"조건","soxl_implication":"조건 충족 시 SOXL에 나타날 수 있는 방향성","invalidators":"무효화 조건"},
-    {"name":"중립 시나리오","conditions":"조건","soxl_implication":"조건 충족 시 SOXL에 나타날 수 있는 방향성","invalidators":"무효화 조건"},
-    {"name":"하방 시나리오","conditions":"조건","soxl_implication":"조건 충족 시 SOXL에 나타날 수 있는 방향성","invalidators":"무효화 조건"}
+    {"name":"상방 시나리오","conditions":"...","soxl_implication":"...","invalidators":"..."},
+    {"name":"중립 시나리오","conditions":"...","soxl_implication":"...","invalidators":"..."},
+    {"name":"하방 시나리오","conditions":"...","soxl_implication":"...","invalidators":"..."}
   ],
-  "watch_variables": ["변수 + 확인 기준 6~8개"],
-  "key_implication": "전체를 관통하는 한 문장"
+  "watch_variables": ["..."],
+  "key_implication": "..."
 }
 """.strip()
 
@@ -326,24 +326,24 @@ def parse_json_text(text: str) -> dict:
 
 
 def normalize_gemini_output(obj: dict) -> dict:
-    """Normalize Gemini output while tolerating minor field-name variations."""
+    """Normalize the two-stage Gemini structure without changing its meaning."""
     if not isinstance(obj, dict):
         raise ValueError("Gemini result is not an object")
     aliases = {
-        "translation": ("summary",),
-        "agentnews_summary": ("themes",),
+        "translation": ("translated_text", "translation_text", "summary"),
+        "agentnews_summary": ("summary", "themes"),
+        "agentnews_themes": ("themes",),
         "key_implication": ("soxl_analysis", "soxl_statement", "implication"),
     }
     for canonical, names in aliases.items():
-        if canonical not in obj:
+        if canonical not in obj or not obj.get(canonical):
             for name in names:
-                if name in obj and obj[name]:
+                if obj.get(name):
                     obj[canonical] = obj[name]
                     break
-    if "translation" not in obj and "summary" in obj:
-        obj["translation"] = obj["summary"]
-    if "agentnews_summary" not in obj and "themes" in obj:
-        obj["agentnews_summary"] = obj["themes"]
+    obj.setdefault("translation", [])
+    obj.setdefault("agentnews_summary", [])
+    obj.setdefault("agentnews_themes", [])
     obj.setdefault("macro_snapshot", [])
     obj.setdefault("scenarios", [])
     obj.setdefault("watch_variables", [])
@@ -352,42 +352,28 @@ def normalize_gemini_output(obj: dict) -> dict:
 
 def korean_quality_ok(obj: dict) -> bool:
     obj = normalize_gemini_output(obj)
-    translation = obj.get("translation")
-    summary = obj.get("agentnews_summary")
-    macro = obj.get("macro_snapshot")
+    def as_list(v):
+        if isinstance(v, str): return [v]
+        return v if isinstance(v, list) else []
+    translation = as_list(obj.get("translation")); obj["translation"] = translation
+    summary = as_list(obj.get("agentnews_summary")); obj["agentnews_summary"] = summary
+    themes = as_list(obj.get("agentnews_themes")); obj["agentnews_themes"] = themes
+    macro = as_list(obj.get("macro_snapshot")); obj["macro_snapshot"] = macro
+    watch = as_list(obj.get("watch_variables")); obj["watch_variables"] = watch
     scenarios = obj.get("scenarios")
-    watch = obj.get("watch_variables")
     implication = obj.get("key_implication")
-
-    if isinstance(translation, str):
-        translation = [translation]
-        obj["translation"] = translation
-    if isinstance(summary, str):
-        summary = [summary]
-        obj["agentnews_summary"] = summary
-    if isinstance(macro, str):
-        macro = [macro]
-        obj["macro_snapshot"] = macro
-    if isinstance(watch, str):
-        watch = [watch]
-        obj["watch_variables"] = watch
-
-    if not isinstance(translation, list) or len([x for x in translation if str(x).strip()]) < 3:
-        return False
-    if not isinstance(summary, list) or len([x for x in summary if str(x).strip()]) < 2:
-        return False
-    if not isinstance(macro, list) or len([x for x in macro if str(x).strip()]) < 1:
-        return False
-    if not isinstance(scenarios, list) or len(scenarios) < 3:
-        return False
-    if not isinstance(watch, list) or len([x for x in watch if str(x).strip()]) < 3:
-        return False
-    if not isinstance(implication, str) or not implication.strip():
-        return False
-    scenario_text = " ".join(json.dumps(x, ensure_ascii=False) for x in scenarios)
-    all_text = " ".join(str(x) for x in translation + summary + macro + watch + [implication]) + " " + scenario_text
-    hangul = len(re.findall(r"[가-힣]", all_text))
-    return hangul >= 80
+    if len([x for x in translation if str(x).strip()]) < 4: return False
+    if len([x for x in summary if str(x).strip()]) < 3: return False
+    if len([x for x in themes if str(x).strip()]) < 2: return False
+    if len([x for x in macro if str(x).strip()]) < 1: return False
+    if not isinstance(scenarios, list) or len(scenarios) < 3: return False
+    for x in scenarios[:3]:
+        if not isinstance(x, dict): return False
+        if not all(str(x.get(k, '')).strip() for k in ('name','conditions','soxl_implication','invalidators')): return False
+    if len([x for x in watch if str(x).strip()]) < 3: return False
+    if not isinstance(implication, str) or not implication.strip(): return False
+    all_text = " ".join(map(str, translation + summary + themes + macro + watch + [implication] + scenarios))
+    return len(re.findall(r"[가-힣]", all_text)) >= 120
 
 
 def call_gemini(agent_text: str, macro_context: str) -> dict:
@@ -405,14 +391,17 @@ def call_gemini(agent_text: str, macro_context: str) -> dict:
         )
 
     prompt = (
-        "다음 두 자료를 이용해 번역·요약·조건부 시나리오를 작성하라. "
-        "AgentNews 원문은 번역/요약의 근거이고, 거시환경 자료는 현재 환경 분석의 근거다. "
-        "반드시 JSON 객체 하나만 출력하라.\n\n"
-        "=== A. AGENTNEWS 원문 ===\n" + source + "\n\n"
-        "=== B. 현재 거시환경 공식자료 ===\n" + macro_context + "\n\n"
-        "상방/중립/하방은 예측이나 추천이 아니라 조건부 시나리오다. "
-        "SOXL 가격 목표나 매수·매도 지시는 만들지 마라. "
-        "반드시 지정된 JSON 키를 사용하라."
+        "아래 A를 먼저 의미 보존 번역하고, 그 번역을 근거로 A의 핵심 요약을 작성한 다음, "
+        "B를 별도 근거로 사용해 현재 거시환경과 조건부 SOXL 시나리오를 작성하라. "
+        "A와 B의 정보 출처를 섞지 마라. 특히 A의 문장을 더 강하게 만들지 말고, "
+        "원문의 조건·반증·불확실성·상태 변화를 그대로 유지하라. "
+        "반드시 JSON 객체 하나만 출력하고 지정된 키를 모두 사용하라.\n\n"
+        "=== A. AGENTNEWS 원문 (번역의 1차 근거) ===\n" + source + "\n\n"
+        "=== B. 현재 거시환경 공식자료 (별도 분석 근거) ===\n" + macro_context + "\n\n"
+        "translation은 요약이 아니라 자연스러운 한국어 번역이어야 한다. "
+        "agentnews_summary는 translation 이후에 만드는 별도 요약이다. "
+        "상방/중립/하방은 조건부 경로이며 예측 확률이나 매매 추천이 아니다. "
+        "SOXL 가격 목표와 매수·매도 지시는 만들지 마라."
     )
 
     payload = {
