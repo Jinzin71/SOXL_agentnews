@@ -26,9 +26,10 @@
 
 GitHub Actions의 cron은 UTC입니다.
 
-`0 1 * * *` = 01:00 UTC = 한국시간 10:00.
+`32 0 * * *` = 00:32 UTC = 한국시간 09:32 (예비 실행 10:07, 10:42 포함, 자동 발송은 하루 1번).
 
-GitHub Actions 자체는 정확한 초 단위 실행을 보장하지 않으며, 약간의 지연이 생길 수 있습니다.
+GitHub Actions schedule은 몇 시간씩 지연될 수 있습니다. 정시 발송은 README의
+'외부 스케줄러' 설정(repository_dispatch)을 사용하세요.
 
 ## D. 실패 시
 
