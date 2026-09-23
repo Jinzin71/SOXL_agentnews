@@ -1,10 +1,32 @@
 name: SOXL Daily AgentNews Report
 
+# 발송 규칙
+# - 자동 실행(schedule / repository_dispatch)은 한국시간 기준 하루 1번만 발송합니다.
+#   오늘(KST) 이미 성공한 자동 실행이 있으면 이후 자동 실행은 발송 없이 종료합니다.
+# - 수동 실행(Run workflow = workflow_dispatch)은 이 제한과 무관하게 항상 발송합니다.
+#
+# 발송 시각
+# - 목표: 매일 09:30 KST (= 00:30 UTC)
+# - GitHub 자체 schedule은 수 시간씩 지연될 수 있습니다(실제로 09:30 → 14:00경 실행).
+#   정시 발송이 필요하면 외부 스케줄러(cron-job.org 등)가 09:30 KST에
+#   repository_dispatch(event_type: soxl-daily)를 호출하도록 설정하세요. (README 참고)
+# - 아래 schedule은 외부 스케줄러가 없거나 실패했을 때를 위한 예비 실행입니다.
+#   정각/30분은 GitHub 부하가 몰려 지연이 커서 살짝 비껴 둡니다.
+
 on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [soxl-daily]
   schedule:
-    - cron: "30 0 * * *"
-    - cron: "45 1 * * *"
+    - cron: "32 0 * * *"   # 09:32 KST
+    - cron: "7 1 * * *"    # 10:07 KST (예비)
+    - cron: "42 1 * * *"   # 10:42 KST (예비)
+
+# 자동 실행끼리 동시에 돌면서 중복 발송하지 않도록 한 줄로 세웁니다.
+# 수동 실행은 run_id별로 독립 그룹이라 막히지 않습니다.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || 'soxl-daily-auto' }}
+  cancel-in-progress: false
 
 jobs:
   report:
@@ -12,20 +34,44 @@ jobs:
     timeout-minutes: 75
     permissions:
       contents: read
+      actions: read
 
     steps:
+      - name: Skip if today's automatic report was already sent
+        id: guard
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since=$(date -u -d "$(TZ=Asia/Seoul date +%F)T00:00:00+09:00" +%Y-%m-%dT%H:%M:%SZ)
+          echo "Event: ${GITHUB_EVENT_NAME}, KST day starts at ${since}"
+          sent=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/workflows/soxl_daily_v2.yml/runs" \
+            -f status=success -f created=">=${since}" -f per_page=100 \
+            --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID}) | select(.event == \"schedule\" or .event == \"repository_dispatch\")] | length")
+          echo "Successful automatic runs today (KST): ${sent}"
+          if [ "${sent}" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::오늘(KST) 자동 발송이 이미 완료되어 이번 실행은 건너뜁니다."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v6
 
       - name: Setup Python
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Install requests
+        if: steps.guard.outputs.skip != 'true'
         run: pip install requests
 
       - name: Run AgentNews-only report + notifications
+        if: steps.guard.outputs.skip != 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           # 1순위 → 2순위 → 3순위 자동 fallback

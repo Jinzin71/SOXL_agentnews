@@ -13,9 +13,9 @@ Telegram + KakaoTalk '나에게 보내기'로 전송하도록 만든 GitHub Acti
   - 오늘/다음 미국 거래일의 실적 일정 확인
   - Bull / Base / Bear 시나리오와 전환 트리거
   - Telegram + Kakao 전송
-- `.github/workflows/soxl_daily.yml`
-  - 매일 01:00 UTC (= 한국시간 10:00) 실행
-  - 수동 실행도 가능
+- `.github/workflows/soxl_daily_v2.yml`
+  - 매일 09:30 KST (= 00:30 UTC) 목표, 자동 발송은 하루 1번
+  - 수동 실행(Run workflow)은 횟수 제한 없이 항상 발송
 
 ## 1. GitHub 저장소 만들기
 
@@ -59,7 +59,29 @@ Actions → `SOXL Daily Scenario Report` → Run workflow
 
 정상 실행되면 Telegram과 Kakao '나와의 채팅'으로 전송됩니다.
 
-## 6. 중요한 동작 규칙
+## 6. 발송 시각을 정확히 맞추기 (외부 스케줄러)
+
+GitHub Actions의 `schedule`은 무료 러너 부하에 따라 **몇 시간씩 늦게** 실행될 수 있습니다
+(실제 기록: 09:30 KST 예약 → 14:00~15:40 KST 실행). 코드로는 이 지연을 없앨 수 없으므로,
+정시 발송이 필요하면 외부 스케줄러가 워크플로를 직접 호출하게 합니다.
+
+1. GitHub → Settings → Developer settings → Fine-grained personal access tokens → 새 토큰
+   - Repository access: 이 저장소만
+   - Permissions: **Contents: Read and write** (repository_dispatch 호출에 필요)
+2. [cron-job.org](https://cron-job.org) 등에서 작업 생성
+   - 시간: 매일 09:30, 시간대 `Asia/Seoul`
+   - URL: `https://api.github.com/repos/<OWNER>/<REPO>/dispatches`
+   - Method: `POST`
+   - Headers:
+     - `Authorization: Bearer <위 토큰>`
+     - `Accept: application/vnd.github+json`
+     - `Content-Type: application/json`
+   - Body: `{"event_type": "soxl-daily"}`
+
+외부 호출과 GitHub 예비 schedule 중 **먼저 성공한 1건만 발송**되고,
+나머지 자동 실행은 발송 없이 바로 종료됩니다. 수동 실행은 이 계산에 포함되지 않습니다.
+
+## 7. 중요한 동작 규칙
 
 - AgentNews에서 오늘 날짜의 `00:00 UTC` 페이지를 정확히 찾습니다.
 - 없으면 다른 시간대 업데이트로 대체하지 않습니다.

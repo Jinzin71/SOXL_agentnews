@@ -51,6 +51,8 @@ GEMINI_MAX_RETRIES = int(os.environ.get("GEMINI_MAX_RETRIES", "2"))
 GEMINI_RETRY_BASE_SECONDS = int(os.environ.get("GEMINI_RETRY_BASE_SECONDS", "30"))
 GEMINI_RETRY_MAX_SECONDS = int(os.environ.get("GEMINI_RETRY_MAX_SECONDS", "180"))
 KAKAO_TEXT_LIMIT = 380
+KAKAO_NEWS_LINE_LIMIT = 70   # 1️⃣, 2️⃣ AgentNews lines
+KAKAO_MACRO_LINE_LIMIT = 50  # 3️⃣ macro lines
 TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
 KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
 KAKAO_SEND_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
@@ -582,6 +584,11 @@ def clean(value) -> str:
     return re.sub(r"\s+", " ", str(value)).strip()
 
 
+def shorten(text: str, limit: int) -> str:
+    """Cap one KakaoTalk line so later sections are not cut off by the 380-char limit."""
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def build_outputs(url: str, target: dt.date, obj: dict) -> dict[str, str]:
     """
     Notification formatting:
@@ -654,12 +661,13 @@ def build_outputs(url: str, target: dt.date, obj: dict) -> dict[str, str]:
     w1 = watch[0] if watch else ""
     w2 = watch[1] if len(watch) > 1 else ""
 
+    # Keep 1️⃣~3️⃣ short enough that 4️⃣ (scenarios) always fits in the Kakao message.
     kaka_lines = [
         f"📰 SOXL | {target.isoformat()}",
-        f"1️⃣ 🗞️ {s1}",
-        f"2️⃣ 🗞️ {s2}",
-        f"3️⃣ 🌐 {m1}",
-        f"   {m2}",
+        f"1️⃣ 🗞️ {shorten(s1, KAKAO_NEWS_LINE_LIMIT)}",
+        f"2️⃣ 🗞️ {shorten(s2, KAKAO_NEWS_LINE_LIMIT)}",
+        f"3️⃣ 🌐 {shorten(m1, KAKAO_MACRO_LINE_LIMIT)}",
+        f"   {shorten(m2, KAKAO_MACRO_LINE_LIMIT)}",
         f"4️⃣ 📈 🟢{clean(first.get('conditions'))}",
         f"   🟡{clean(second.get('conditions'))}",
         f"   🔴{clean(third.get('conditions'))}",
