@@ -13,7 +13,9 @@ AgentNews-only SOXL report.
 """
 from __future__ import annotations
 
+import csv
 import datetime as dt
+import io
 import json
 import os
 import re
@@ -58,6 +60,8 @@ TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
 KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
 KAKAO_SEND_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
 RETRY_INTERVAL_SECONDS = 300
+# Operational warnings collected during a run and sent as a follow-up Telegram message.
+NOTICES: list[str] = []
 WEEKDAY_DEADLINE = (1, 30)  # 01:30 UTC
 WEEKEND_DEADLINE = (0, 45)  # 00:45 UTC
 
@@ -66,6 +70,22 @@ HEADERS = {
     "Accept": "text/markdown",
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
+}
+
+# Official macro sources that answer from GitHub-hosted runners without an API key.
+# (FRED times out from GitHub runners, and the Census API requires a key.)
+TREASURY_CSV_URL = (
+    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+    "daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve"
+    "&field_tdr_date_value={year}&page&_format=csv"
+)
+EFFR_URL = "https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json"
+BLS_API_URL = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
+CENSUS_WIDGET_URL = "https://www.census.gov/econwidget"
+FOMC_CALENDAR_URL = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+DATA_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; SOXL-daily-report/2.0)",
+    "Accept": "*/*",
 }
 
 SCHEMA = {
@@ -242,96 +262,205 @@ def fetch_with_retry(target: dt.date) -> tuple[str | None, str]:
         attempt += 1
 
 
-def fetch_text(url: str, timeout: int = 8) -> tuple[str, str]:
+def fetch_text(url: str, timeout: int = 8, headers: dict | None = None) -> tuple[str, str]:
     try:
-        r = requests.get(url, headers=HEADERS, timeout=timeout)
+        r = requests.get(url, headers=headers or HEADERS, timeout=timeout)
         r.raise_for_status()
+        if "charset" not in r.headers.get("content-type", "").lower():
+            r.encoding = "utf-8"  # requests would otherwise assume ISO-8859-1
         return r.text, r.headers.get("content-type", "")
     except Exception as exc:
         return "", f"{type(exc).__name__}: {exc}"
+
+
+def pct_change(new: float, old: float) -> float:
+    return (new / old - 1) * 100
+
+
+def bls_monthly(series_ids: list[str], today: dt.date) -> dict[str, dict[tuple[int, int], float]]:
+    """Monthly BLS observations keyed by (year, month) for each series."""
+    r = requests.post(
+        BLS_API_URL,
+        # Two years back so January can still compare last December with the year before.
+        json={"seriesid": series_ids, "startyear": str(today.year - 2), "endyear": str(today.year)},
+        headers=DATA_HEADERS,
+        timeout=30,
+    )
+    r.raise_for_status()
+    data = r.json()
+    if data.get("status") != "REQUEST_SUCCEEDED":
+        raise RuntimeError(f"BLS API: {data.get('status')} {data.get('message')}")
+    out: dict[str, dict[tuple[int, int], float]] = {}
+    for series in data["Results"]["series"]:
+        values = {}
+        for o in series["data"]:
+            # M13 is the annual average; "-" marks a missing value.
+            if not re.fullmatch(r"M(0[1-9]|1[0-2])", o["period"]):
+                continue
+            try:
+                values[(int(o["year"]), int(o["period"][1:]))] = float(o["value"])
+            except ValueError:
+                continue
+        out[series["seriesID"]] = values
+    return out
+
+
+def monthly_changes(data: dict, sa_id: str, nsa_id: str) -> tuple[tuple[int, int], float, float]:
+    """Latest month, month-over-month % (seasonally adjusted), year-over-year % (not adjusted)."""
+    sa = data[sa_id]
+    latest = max(sa)
+    prev = (latest[0], latest[1] - 1) if latest[1] > 1 else (latest[0] - 1, 12)
+    nsa = data[nsa_id]
+    year_ago = (latest[0] - 1, latest[1])
+    return latest, pct_change(sa[latest], sa[prev]), pct_change(nsa[latest], nsa[year_ago])
+
+
+def price_facts(today: dt.date) -> tuple[list[str], list[str]]:
+    """CPI (headline, core) and PPI final demand from the BLS API."""
+    ids = ["CUSR0000SA0", "CUUR0000SA0", "CUSR0000SA0L1E", "CUUR0000SA0L1E", "WPSFD4", "WPUFD4"]
+    try:
+        data = bls_monthly(ids, today)
+    except Exception as exc:
+        return [], [f"BLS: {type(exc).__name__}: {exc}"]
+
+    facts: list[str] = []
+    errors: list[str] = []
+    try:
+        (y, m), m_all, y_all = monthly_changes(data, "CUSR0000SA0", "CUUR0000SA0")
+        _, m_core, y_core = monthly_changes(data, "CUSR0000SA0L1E", "CUUR0000SA0L1E")
+        facts.append(
+            f"{y}년 {m}월 CPI: 전월 대비 {m_all:+.1f}%, 전년 대비 {y_all:+.1f}% / "
+            f"근원 CPI: 전월 대비 {m_core:+.1f}%, 전년 대비 {y_core:+.1f}%"
+        )
+    except Exception as exc:
+        errors.append(f"CPI: {type(exc).__name__}: {exc}")
+    try:
+        (y, m), m_ppi, y_ppi = monthly_changes(data, "WPSFD4", "WPUFD4")
+        facts.append(f"{y}년 {m}월 PPI 최종수요: 전월 대비 {m_ppi:+.1f}%, 전년 대비 {y_ppi:+.1f}%")
+    except Exception as exc:
+        errors.append(f"PPI: {type(exc).__name__}: {exc}")
+    return facts, errors
+
+
+def treasury_yields(year: int) -> list[dict[str, str]]:
+    """Daily Treasury par yield curve rows for one year, newest first."""
+    url = TREASURY_CSV_URL.format(year=year)
+    r = requests.get(url, headers=DATA_HEADERS, timeout=20)
+    r.raise_for_status()
+    return list(csv.DictReader(io.StringIO(r.text)))
+
+
+def rate_facts(today: dt.date) -> tuple[list[str], list[str]]:
+    """Treasury yields, 2s10s spread and the fed funds target range."""
+    facts: list[str] = []
+    errors: list[str] = []
+
+    try:
+        rows: list[dict[str, str]] = []
+        for year in (today.year, today.year - 1):
+            try:
+                rows += treasury_yields(year)
+            except Exception:
+                if year != today.year:
+                    raise  # early January: this year's file may not exist yet
+            if len(rows) >= 2:
+                break
+        latest, prev = rows[0], rows[1]
+        day = dt.datetime.strptime(latest["Date"], "%m/%d/%Y").date().isoformat()
+        for col, name in [("2 Yr", "미국 2년물"), ("10 Yr", "미국 10년물"), ("30 Yr", "미국 30년물")]:
+            v, p = float(latest[col]), float(prev[col])
+            facts.append(f"{name} 국채금리 {v:.2f}% ({day} 기준, 전 거래일 대비 {round((v - p) * 100):+d}bp)")
+        spread = round((float(latest["10 Yr"]) - float(latest["2 Yr"])) * 100)
+        facts.append(f"장단기 금리차(10년물-2년물) {spread:+d}bp")
+    except Exception as exc:
+        errors.append(f"Treasury yields: {type(exc).__name__}: {exc}")
+
+    try:
+        r = requests.get(EFFR_URL, headers=DATA_HEADERS, timeout=20)
+        r.raise_for_status()
+        effr = r.json()["refRates"][0]
+        facts.append(
+            f"연방기금금리 목표범위 {effr['targetRateFrom']:.2f}~{effr['targetRateTo']:.2f}%, "
+            f"실효금리 {effr['percentRate']:.2f}% ({effr['effectiveDate']} 기준)"
+        )
+    except Exception as exc:
+        errors.append(f"EFFR: {type(exc).__name__}: {exc}")
+
+    return facts, errors
+
+
+def retail_facts(today: dt.date) -> tuple[list[str], list[str]]:
+    """Latest advance retail sales from the Census economic indicators widget."""
+    econ, err = fetch_text(CENSUS_WIDGET_URL, timeout=20, headers=DATA_HEADERS)
+    if not econ:
+        return [], [f"Census: {err}"]
+    block = re.search(r"Advance Monthly Retail Sales</span>.*?</article>", econ, re.S)
+    if not block:
+        return [], ["Census: retail sales block not found"]
+    block = block.group(0)
+    report = re.search(r'class="date">\s*([^<]+?) Report', block)
+    level = re.search(r"\$([0-9,.]+) ?B", block)
+    # The percentage is unsigned; the icon's CSS class carries the direction.
+    direction = re.search(r'class="(increase|decrease)\b', block)
+    pct = re.search(r">\s*([0-9.]+)%\s*<", block)
+    if not (report and level and pct):
+        return [], ["Census: retail sales figures not found"]
+    sign = {"increase": "+", "decrease": "-"}.get(direction.group(1) if direction else "", "")
+    return [
+        f"미국 소매판매 속보치({report.group(1)}): ${level.group(1)}B, 전월 대비 {sign}{pct.group(1)}%"
+    ], []
+
+
+def fomc_facts(today: dt.date) -> tuple[list[str], list[str]]:
+    """Decision and inflation sentences quoted from the latest FOMC statement."""
+    calendar, err = fetch_text(FOMC_CALENDAR_URL, timeout=20, headers=DATA_HEADERS)
+    if not calendar:
+        return [], [f"FOMC calendar: {err}"]
+    dates = sorted(
+        d for d in set(re.findall(r"/newsevents/pressreleases/monetary(\d{8})a\.htm", calendar))
+        if d <= today.strftime("%Y%m%d")
+    )
+    if not dates:
+        return [], ["FOMC calendar: no statement link found"]
+
+    latest = dates[-1]
+    url = f"https://www.federalreserve.gov/newsevents/pressreleases/monetary{latest}a.htm"
+    body, err = fetch_text(url, timeout=20, headers=DATA_HEADERS)
+    if not body:
+        return [], [f"FOMC statement {latest}: {err}"]
+
+    plain = re.sub(r"<!--.*?-->", " ", body, flags=re.S)
+    plain = re.sub(r"<[^>]+>", " ", plain)
+    plain = re.sub(r"\s+", " ", plain)
+    day = f"{latest[:4]}-{latest[4:6]}-{latest[6:]}"
+    facts = []
+    decision = re.search(
+        r"(?:In support of its goals, )?the Committee decided to (?:raise|lower|maintain)"
+        r"[^.]*?target range for the federal funds rate[^.]*\.",
+        plain,
+        re.I,
+    )
+    inflation = re.search(r"\bInflation (?:has |remains |remained |moved |eased |declined |picked )[^.]*\.", plain)
+    if decision:
+        facts.append(f"최근 FOMC 성명({day}) 금리 결정 원문: \"{decision.group(0)}\"")
+    if inflation:
+        facts.append(f"최근 FOMC 성명({day}) 물가 평가 원문: \"{inflation.group(0)}\"")
+    if not facts:
+        return [], [f"FOMC statement {latest}: decision/inflation sentences not found"]
+    return facts, []
 
 
 def fetch_macro_context(today: dt.date) -> tuple[str, list[str]]:
     """Collect a small, auditable set of free official macro facts."""
     facts: list[str] = []
     errors: list[str] = []
-
-    # Federal Reserve H.15: Treasury yields and effective fed funds rate.
-    h15, err = fetch_text("https://www.federalreserve.gov/releases/h15/")
-    if h15:
-        plain = re.sub(r"<[^>]+>", " ", h15)
-        plain = re.sub(r"\s+", " ", plain)
-        def row_value(label: str) -> str | None:
-            m = re.search(rf"{re.escape(label)}\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)", plain)
-            return m.group(5) if m else None
-        for label, name in [("2-year", "미국 2년물"), ("10-year", "미국 10년물"), ("30-year", "미국 30년물")]:
-            v = row_value(label)
-            if v:
-                facts.append(f"{name} 최신 H.15 종가 {v}%")
-        m = re.search(r"Federal funds \(effective\).*?([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)", plain)
-        if m:
-            facts.append(f"미국 유효 연방기금금리 최신치 {m.group(5)}%")
-    else:
-        errors.append(f"Fed H.15: {err}")
-
-    # Latest FOMC statement: search backwards because the release URL is date-based.
-    fomc_found = False
-    for delta in range(0, 10):
-        d = today - dt.timedelta(days=delta)
-        url = f"https://www.federalreserve.gov/newsevents/pressreleases/monetary{d:%Y%m%d}a.htm"
-        body, err = fetch_text(url)
-        if body and "FOMC statement" in body and "target range" in body:
-            plain = re.sub(r"<[^>]+>", " ", body)
-            plain = re.sub(r"\s+", " ", plain)
-            m = re.search(r"raise the target range.*?to ([0-9]+(?:\\.[0-9]+)? to [0-9]+(?:\\.[0-9]+)?) percent", plain, re.I)
-            if m:
-                facts.append(f"최근 FOMC 결정: 연방기금금리 목표범위 {m.group(1)}%p")
-            else:
-                facts.append("최근 FOMC 성명에서 금리정책 변경 확인")
-            if re.search(r"Inflation remains elevated", plain, re.I):
-                facts.append("최근 FOMC 성명: 인플레이션이 여전히 높은 수준이라고 명시")
-            fomc_found = True
-            break
-    if not fomc_found:
-        errors.append("최근 14일 FOMC 성명 자동 탐색 실패")
-
-    # BLS CPI / PPI current pages.
-    cpi, err = fetch_text("https://www.bls.gov/cpi/")
-    if cpi:
-        plain = re.sub(r"<[^>]+>", " ", cpi)
-        plain = re.sub(r"\s+", " ", plain)
-        m = re.search(r"CPI for all items increases ([0-9.]+)%.*?rose ([0-9.]+)% over the last 12 months.*?less food and energy rose ([0-9.]+)%.*?up ([0-9.]+)% over the year", plain, re.I)
-        if m:
-            facts.append(f"최근 CPI: 월간 +{m.group(1)}%, 전년 대비 +{m.group(2)}%; 근원 CPI 월간 +{m.group(3)}%, 전년 대비 +{m.group(4)}%")
-    else:
-        errors.append(f"BLS CPI: {err}")
-
-    ppi, err = fetch_text("https://www.bls.gov/ppi/")
-    if ppi:
-        plain = re.sub(r"<[^>]+>", " ", ppi)
-        plain = re.sub(r"\s+", " ", plain)
-        m = re.search(r"PPI for final demand moves up ([0-9.]+)%.*?Prices for final demand rose ([0-9.]+)% for the 12 months ended", plain, re.I)
-        if m:
-            facts.append(f"최근 PPI 최종수요: 월간 +{m.group(1)}%, 전년 대비 +{m.group(2)}%")
-    else:
-        errors.append(f"BLS PPI: {err}")
-
-    # Census economic indicators: retail sales.
-    econ, err = fetch_text("https://www.census.gov/econwidget")
-    if econ:
-        plain = re.sub(r"<[^>]+>", " ", econ)
-        plain = re.sub(r"\s+", " ", plain)
-        m = re.search(r"Advance Monthly Retail Sales.*?August 2026 Report.*?\$([0-9,.]+) B.*?([+-]?[0-9.]+)%", plain, re.I)
-        if m:
-            facts.append(f"8월 미국 소매판매 속보치: ${m.group(1)}B, 전월 대비 {m.group(2)}%")
-    else:
-        errors.append(f"Census 경제지표: {err}")
-
-    # Remaining scheduled releases for this week, based on official calendars.
-    if today == dt.date(2026, 9, 17):
-        facts.append("이번 주 잔여 주요 일정: 9월 17일 신규주택착공, 9월 18일 주별 고용·실업 자료")
-    elif today == dt.date(2026, 9, 18):
-        facts.append("이번 주 잔여 주요 일정: 9월 18일 주별 고용·실업 자료")
+    for collect in (rate_facts, fomc_facts, price_facts, retail_facts):
+        try:
+            f, e = collect(today)
+        except Exception as exc:
+            f, e = [], [f"{collect.__name__}: {type(exc).__name__}: {exc}"]
+        facts += f
+        errors += e
 
     if not facts:
         facts.append("공식 거시자료 자동 수집 결과가 없어 AgentNews 원문만으로 시나리오를 구성해야 함")
@@ -809,9 +938,18 @@ def refresh_kakao_access_token() -> str:
         data["client_secret"] = client_secret
     r = requests.post(KAKAO_TOKEN_URL, data=data, timeout=25)
     r.raise_for_status()
-    access_token = r.json().get("access_token")
+    body = r.json()
+    access_token = body.get("access_token")
     if not access_token:
         raise RuntimeError("Kakao token response did not contain access_token.")
+    if body.get("refresh_token"):
+        # Kakao only issues a new refresh token when the current one has less than
+        # a month left. The stored secret cannot be updated from here, so warn.
+        NOTICES.append(
+            "카카오 refresh token 만료가 1개월 이내로 다가왔습니다. "
+            "PC에서 kakao_sender.py auth로 재인증한 뒤 GitHub Secret "
+            "KAKAO_REFRESH_TOKEN을 새 값으로 바꿔 주세요."
+        )
     return access_token
 
 
@@ -877,9 +1015,11 @@ def main() -> int:
     print("JSON report saved: latest_soxl_report.json")
 
     errors = []
+    delivered = []
     try:
         print("Sending Telegram...", file=sys.stderr)
         send_telegram(payload["telegram"])
+        delivered.append("Telegram")
         print("Telegram send completed.", file=sys.stderr)
     except Exception as exc:
         errors.append(f"Telegram: {type(exc).__name__}: {exc}")
@@ -888,15 +1028,28 @@ def main() -> int:
         print(f"Kakao report length: {len(payload['kakaotalk'])}/{KAKAO_TEXT_LIMIT}", file=sys.stderr)
         print("Sending KakaoTalk...", file=sys.stderr)
         send_kakao(payload["kakaotalk"])
+        delivered.append("Kakao")
         print("KakaoTalk send completed.", file=sys.stderr)
     except Exception as exc:
         errors.append(f"Kakao: {type(exc).__name__}: {exc}")
 
     print(out)
-    if errors:
+    for e in errors:
+        print(f"::warning::{e}")
+    notices = NOTICES + [f"발송 실패 — {e}" for e in errors]
+    if notices and "Telegram" in delivered:
+        try:
+            send_telegram("⚠️ SOXL 자동 발송 점검\n" + "\n".join(f"• {x}" for x in notices))
+        except Exception as exc:
+            print(f"Telegram notice failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+    if not delivered:
+        # Nothing reached the user: fail so the next automatic run retries.
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print("All notifications sent successfully.", file=sys.stderr)
+    # At least one channel delivered: count today's report as sent so the backup
+    # schedules do not resend it (a failed channel is reported via the notice).
+    print(f"Delivered via: {', '.join(delivered)}", file=sys.stderr)
     return 0
 
 
