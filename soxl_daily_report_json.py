@@ -134,6 +134,7 @@ SYSTEM_PROMPT = r"""
 - 경제 전문가가 투자 경험이 많지 않은 일반인에게 아침 브리핑을 해주듯 쓴다. 존댓말(~습니다체)을 쓴다.
 - 개조식 나열 대신 '그래서', '왜냐하면', '다만', '반면' 같은 연결어로 문장이 매끄럽게 이어지는 문단으로 쓴다.
 - 전문용어는 처음 나올 때 쉬운 말로 풀어준다. AgentNews 프레임워크 내부 용어(Falsifier, LAPSE, pathology, anchor 등)는 그대로 옮기지 말고, 그 점검이 무엇을 확인하는지와 오늘 결과가 무엇을 뜻하는지를 일상어로 설명한다.
+- 아래 쉬운 말 치환표를 텔레그램과 카카오톡 모두에 적용한다.
 - 숫자는 원문 그대로 쓰되, 그 숫자가 높은지 낮은지, 무엇과 비교한 것인지 함께 알려준다.
 - what_happened: AgentNews 내용을 풀어 쓴 3~5문장 문단 (A 근거만).
 - why_it_matters: 그 내용이 반도체·SOXL 투자자에게 왜 중요한지 2~3문장 문단.
@@ -144,13 +145,22 @@ SYSTEM_PROMPT = r"""
 - 카카오톡만 읽어도 오늘의 핵심 내용과 그 의미를 이해할 수 있어야 한다. 무엇이 일어났는지와 그래서 무엇을 뜻하는지를 반드시 함께 쓴다.
 - 문장 대신 개조식(명사형 종결)으로 쓰고, 원인·결과·전망은 '→', 방향은 '↑', '↓', 여러 항목은 '·'로 연결한다.
 - 수치(%, bp, 지수, 날짜)는 A·B에 있는 그대로 최대한 살린다. 없는 숫자는 만들지 않는다.
-- 프레임워크 내부 용어는 쉬운 말로 바꾼다. 예: '반증 테스트 LAPSE' → '급변 점검 조건 미충족 → 판단 보류'.
+- 프레임워크 내부 용어는 아래 치환표대로 쉬운 말로 바꾼다. 예: '반증 테스트 LAPSE' → '급변 점검 조건 미충족 → 판단 보류'.
+- 줄 앞에 '·', '-', '•' 같은 글머리표를 붙이지 않는다 (코드가 붙인다).
 - 각 줄은 40자 이내의 완결된 표현이어야 한다. 줄 중간에서 끊기거나 '…'로 끝나면 안 된다.
 - 모든 값의 글자 수 합계는 250자 이내로 한다 (카카오톡 전송 제한).
 - news: AgentNews 핵심 2~3줄. 예: '나스닥 변동폭 0.85% → 기준 1.5% 미달 → 급변 신호 없음'.
 - macro: 현재 거시환경 1~2줄 (B 근거만).
 - up / base / down: 각 시나리오를 '조건 → SOXL 영향' 한 줄로. 예: '인플레↓·금리 안정 → 반도체 강세'.
 - watch: 이번 주 체크할 변수 2~4개를 '·'로 연결한 한 줄.
+
+쉬운 말 치환표 (텔레그램·카카오톡 공통, 왼쪽 표현을 그대로 쓰지 않는다):
+- 반증(Falsifier) 테스트 / 반증 조건 → '시장 급변 여부를 확인하는 점검' (카카오톡: '급변 점검')
+- LAPSE / 테스트 불가 / 유예 → '조건이 안 돼 판단 보류'
+- 병리(pathology) 횟수 → '이상 신호 횟수'
+- 베어 스티프닝 → '장기 금리가 단기 금리보다 더 크게 오르는 현상' (카카오톡: '장기금리↑ 더 큼')
+- 불 플래트닝 / 베어 플래트닝 / 불 스티프닝 → 어느 만기 금리가 어느 방향으로 더 움직였는지 풀어 쓴다
+- vindicated / contested → '맞아떨어짐' / '아직 논쟁 중'
 
 정확한 JSON 키:
 {
@@ -442,7 +452,13 @@ def fomc_facts(today: dt.date) -> tuple[list[str], list[str]]:
     )
     inflation = re.search(r"\bInflation (?:has |remains |remained |moved |eased |declined |picked )[^.]*\.", plain)
     if decision:
-        facts.append(f"최근 FOMC 성명({day}) 금리 결정 원문: \"{decision.group(0)}\"")
+        # State the direction in Korean so the model cannot misread raise/lower.
+        sentence = decision.group(0)
+        action = re.search(r"decided to (raise|lower|maintain)", sentence, re.I).group(1).lower()
+        size = re.search(r"by (\d+)/(\d+) percentage point", sentence)
+        step = f" {int(size.group(1)) / int(size.group(2)):.2f}%p" if size else ""
+        verb = {"raise": f"기준금리{step} 인상", "lower": f"기준금리{step} 인하", "maintain": "기준금리 동결"}[action]
+        facts.append(f"최근 FOMC 결정({day}): {verb} (원문: \"{sentence}\")")
     if inflation:
         facts.append(f"최근 FOMC 성명({day}) 물가 평가 원문: \"{inflation.group(0)}\"")
     if not facts:
@@ -844,20 +860,25 @@ def build_telegram(url: str, target: dt.date, obj: dict) -> str:
     return "\n".join(lines)
 
 
+def kakao_line(value) -> str:
+    """Gemini sometimes adds its own bullet; the layout below adds one already."""
+    return re.sub(r"^(?:[·•*]\s*|-\s+)+", "", clean(value))  # keep "-0.3%" intact
+
+
 def build_kakao(target: dt.date, kakao: dict) -> str:
     """Compact Kakao summary; Gemini writes the lines, the layout is fixed here."""
-    news = [clean(x) for x in as_list(kakao.get("news")) if clean(x)]
-    macro = [clean(x) for x in as_list(kakao.get("macro")) if clean(x)]
+    news = [kakao_line(x) for x in as_list(kakao.get("news")) if kakao_line(x)]
+    macro = [kakao_line(x) for x in as_list(kakao.get("macro")) if kakao_line(x)]
     lines = [f"📰 SOXL | {target.isoformat()}", "1️⃣ 🗞️ 뉴스"]
     lines += [f"· {x}" for x in news]
     lines += ["2️⃣ 🌐 거시"]
     lines += [f"· {x}" for x in macro]
     lines += [
         "3️⃣ 📈 시나리오",
-        f"🟢 {clean(kakao.get('up'))}",
-        f"🟡 {clean(kakao.get('base'))}",
-        f"🔴 {clean(kakao.get('down'))}",
-        f"4️⃣ 👀 체크: {clean(kakao.get('watch'))}",
+        f"🟢 {kakao_line(kakao.get('up'))}",
+        f"🟡 {kakao_line(kakao.get('base'))}",
+        f"🔴 {kakao_line(kakao.get('down'))}",
+        f"4️⃣ 👀 체크: {kakao_line(kakao.get('watch'))}",
     ]
     return "\n".join(lines)
 
