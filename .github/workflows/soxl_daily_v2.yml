@@ -24,6 +24,10 @@ on:
 
 # 자동 실행끼리 동시에 돌면서 중복 발송하지 않도록 한 줄로 세웁니다.
 # 수동 실행은 run_id별로 독립 그룹이라 막히지 않습니다.
+# 일시 정지: 이 날짜(KST) 전까지 자동 실행은 발송 없이 종료합니다. 재개 후에는 지워도 됩니다.
+env:
+  PAUSE_UNTIL_KST: "2026-11-01"
+
 concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || 'soxl-daily-auto' }}
   cancel-in-progress: false
@@ -43,7 +47,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          since=$(date -u -d "$(TZ=Asia/Seoul date +%F)T00:00:00+09:00" +%Y-%m-%dT%H:%M:%SZ)
+          today_kst=$(TZ=Asia/Seoul date +%F)
+          if [ -n "${PAUSE_UNTIL_KST}" ] && [[ "${today_kst}" < "${PAUSE_UNTIL_KST}" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::${PAUSE_UNTIL_KST}까지 자동 발송 일시 정지 중이라 이번 실행은 건너뜁니다."
+            exit 0
+          fi
+          since=$(date -u -d "${today_kst}T00:00:00+09:00" +%Y-%m-%dT%H:%M:%SZ)
           echo "Event: ${GITHUB_EVENT_NAME}, KST day starts at ${since}"
           sent=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/workflows/soxl_daily_v2.yml/runs" \
             -f status=success -f created=">=${since}" -f per_page=100 \
