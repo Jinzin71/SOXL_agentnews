@@ -60,6 +60,8 @@ TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
 KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
 KAKAO_SEND_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
 RETRY_INTERVAL_SECONDS = 300
+# Treat AgentNews as stalled when its newest edition is older than this.
+AGENTNEWS_STALE_HOURS = 30
 # Operational warnings collected during a run and sent as a follow-up Telegram message.
 NOTICES: list[str] = []
 WEEKDAY_DEADLINE = (1, 30)  # 01:30 UTC
@@ -255,6 +257,20 @@ def retry_deadline(now: dt.datetime) -> dt.datetime:
     return max(deadline, now)
 
 
+def latest_agentnews_update() -> dt.datetime | None:
+    """Newest edition listed in the AgentNews finance archive (None if unknown)."""
+    try:
+        r = requests.get(f"{AGENTNEWS_BASE}/finance/archive.md", headers=HEADERS, timeout=30)
+        r.raise_for_status()
+    except Exception:
+        return None
+    stamps = re.findall(r"/finance/updates/(20\d{2}-\d{2}-\d{2})-(\d{2})", r.text)
+    if not stamps:
+        return None
+    d, h = max(stamps)
+    return dt.datetime.fromisoformat(f"{d}T{h}:00:00+00:00")
+
+
 def fetch_with_retry(target: dt.date) -> tuple[str | None, str]:
     deadline = retry_deadline(utc_now())
     attempt = 1
@@ -263,6 +279,18 @@ def fetch_with_retry(target: dt.date) -> tuple[str | None, str]:
         if url:
             print(f"AgentNews exact 00:00 UTC verified: {url}", file=sys.stderr)
             return url, text
+        if attempt == 1:
+            # A normal morning still has yesterday's 18:00 UTC edition. If the
+            # archive is older than that, AgentNews has stopped publishing and
+            # waiting until the deadline only burns Actions minutes.
+            latest = latest_agentnews_update()
+            if latest and utc_now() - latest > dt.timedelta(hours=AGENTNEWS_STALE_HOURS):
+                text = (
+                    f"AgentNews 업데이트가 {latest:%Y-%m-%d %H:%M} UTC 이후 멈춰 있어 "
+                    f"{target.isoformat()} 00:00 UTC 원문이 없습니다. 기다리지 않고 종료합니다."
+                )
+                print(text, file=sys.stderr)
+                return None, text
         if utc_now() >= deadline:
             print(text, file=sys.stderr)
             return None, text
