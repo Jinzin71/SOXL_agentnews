@@ -13,28 +13,17 @@ name: SOXL Daily AgentNews Report
 # - 아래 schedule은 외부 스케줄러가 없거나 실패했을 때를 위한 예비 실행입니다.
 #   정각/30분은 GitHub 부하가 몰려 지연이 커서 살짝 비껴 둡니다.
 
-#
-# ⏸ 2026-11-01 전까지 일시 정지 중
-# - repository_dispatch(cron-job.org 호출)를 빼 두어 외부 호출로는 실행이 시작되지 않습니다.
-#   11월 1일에 아래 주석 처리된 두 줄을 되살립니다.
-# - schedule은 10월(month=10)을 제외해 11월 1일부터 저절로 다시 돌기 시작합니다.
-#   재개 후에는 월 필드를 다시 `*`로 바꿔야 내년 10월에도 실행됩니다.
-
 on:
   workflow_dispatch:
-  # repository_dispatch:
-  #   types: [soxl-daily]
+  repository_dispatch:
+    types: [soxl-daily]
   schedule:
-    - cron: "32 0 * 1-9,11,12 *"   # 09:32 KST (10월 제외)
-    - cron: "7 1 * 1-9,11,12 *"    # 10:07 KST (예비, 10월 제외)
-    - cron: "42 1 * 1-9,11,12 *"   # 10:42 KST (예비, 10월 제외)
+    - cron: "32 0 * * *"   # 09:32 KST
+    - cron: "7 1 * * *"    # 10:07 KST (예비)
+    - cron: "42 1 * * *"   # 10:42 KST (예비)
 
 # 자동 실행끼리 동시에 돌면서 중복 발송하지 않도록 한 줄로 세웁니다.
 # 수동 실행은 run_id별로 독립 그룹이라 막히지 않습니다.
-# 일시 정지: 이 날짜(KST) 전까지 자동 실행은 발송 없이 종료합니다. 재개 후에는 지워도 됩니다.
-env:
-  PAUSE_UNTIL_KST: "2026-11-01"
-
 concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || 'soxl-daily-auto' }}
   cancel-in-progress: false
@@ -54,13 +43,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          today_kst=$(TZ=Asia/Seoul date +%F)
-          if [ -n "${PAUSE_UNTIL_KST}" ] && [[ "${today_kst}" < "${PAUSE_UNTIL_KST}" ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::${PAUSE_UNTIL_KST}까지 자동 발송 일시 정지 중이라 이번 실행은 건너뜁니다."
-            exit 0
-          fi
-          since=$(date -u -d "${today_kst}T00:00:00+09:00" +%Y-%m-%dT%H:%M:%SZ)
+          since=$(date -u -d "$(TZ=Asia/Seoul date +%F)T00:00:00+09:00" +%Y-%m-%dT%H:%M:%SZ)
           echo "Event: ${GITHUB_EVENT_NAME}, KST day starts at ${since}"
           sent=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/workflows/soxl_daily_v2.yml/runs" \
             -f status=success -f created=">=${since}" -f per_page=100 \
