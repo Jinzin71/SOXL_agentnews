@@ -9,7 +9,7 @@ AgentNews-only SOXL report.
 - 현재 거시환경은 무료 공식 공개자료(Fed/BLS/Census)로 별도 수집하고, AgentNews 원문과 명확히 구분한다.
 - Gemini는 AgentNews 번역·요약과 거시환경 기반의 조건부 SOXL 시나리오/체크변수를 생성한다.
 - 매수/매도 지시가 아니라 조건부 시장 시나리오와 관찰 변수만 제시한다.
-- Output exactly one JSON object: {"telegram": "...", "kakaotalk": "..."}
+- Output exactly one JSON object: {"telegram": "..."} (텔레그램으로만 발송)
 """
 from __future__ import annotations
 
@@ -52,13 +52,7 @@ AI_MAX_INPUT_CHARS = int(os.environ.get("AI_TRANSLATION_MAX_INPUT_CHARS", "10000
 GEMINI_MAX_RETRIES = int(os.environ.get("GEMINI_MAX_RETRIES", "2"))
 GEMINI_RETRY_BASE_SECONDS = int(os.environ.get("GEMINI_RETRY_BASE_SECONDS", "30"))
 GEMINI_RETRY_MAX_SECONDS = int(os.environ.get("GEMINI_RETRY_MAX_SECONDS", "180"))
-KAKAO_TEXT_LIMIT = 380
-# Characters Gemini may use for Kakao content; the rest is section labels and margin.
-KAKAO_CONTENT_TARGET = 250
-KAKAO_COMPRESS_ROUNDS = 2
 TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
-KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
-KAKAO_SEND_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
 RETRY_INTERVAL_SECONDS = 300
 # Treat AgentNews as stalled when its newest edition is older than this.
 AGENTNEWS_STALE_HOURS = 30
@@ -101,7 +95,6 @@ SCHEMA = {
         "watch_variables": {"type": "array", "items": {"type": "string"}},
         "key_implication": {"type": "string"},
         "telegram_briefing": {"type": "object"},
-        "kakao": {"type": "object"},
     },
 }
 
@@ -130,37 +123,23 @@ SYSTEM_PROMPT = r"""
 6. watch_variables: 이번 주 확인할 변수 4~6개. 각 항목은 '무엇을 → 어떻게 해석하는지'가 드러나게 쓴다. 예: '10년물 금리 → 상승 지속 시 반도체 밸류에이션 부담'.
 7. key_implication: 오늘 브리핑 전체를 한 문장으로 요약한 핵심 메시지. '매수/매도' 결론을 내리지 않는다.
 8. telegram_briefing: 텔레그램으로 보내는 본문 브리핑 (아래 텔레그램 규칙).
-9. kakao: 카카오톡으로 보내는 초압축 요약 (아래 카카오톡 규칙).
 
 텔레그램 규칙 (telegram_briefing, scenarios[].story):
 - 경제 전문가가 투자 경험이 많지 않은 일반인에게 아침 브리핑을 해주듯 쓴다. 존댓말(~습니다체)을 쓴다.
 - 개조식 나열 대신 '그래서', '왜냐하면', '다만', '반면' 같은 연결어로 문장이 매끄럽게 이어지는 문단으로 쓴다.
 - 전문용어는 처음 나올 때 쉬운 말로 풀어준다. AgentNews 프레임워크 내부 용어(Falsifier, LAPSE, pathology, anchor 등)는 그대로 옮기지 말고, 그 점검이 무엇을 확인하는지와 오늘 결과가 무엇을 뜻하는지를 일상어로 설명한다.
-- 아래 쉬운 말 치환표를 텔레그램과 카카오톡 모두에 적용한다.
+- 아래 쉬운 말 치환표를 적용한다.
 - 숫자는 원문 그대로 쓰되, 그 숫자가 높은지 낮은지, 무엇과 비교한 것인지 함께 알려준다.
 - what_happened: AgentNews 내용을 풀어 쓴 3~5문장 문단 (A 근거만).
 - why_it_matters: 그 내용이 반도체·SOXL 투자자에게 왜 중요한지 2~3문장 문단.
 - macro_view: 현재 거시환경을 설명하는 2~4문장 문단 (B 근거만).
 - closing: 오늘 무엇에 주목하면 좋을지 전문가로서 건네는 1~2문장 마무리. 매수·매도 권유는 하지 않는다.
 
-카카오톡 규칙 (kakao):
-- 카카오톡만 읽어도 오늘의 핵심 내용과 그 의미를 이해할 수 있어야 한다. 무엇이 일어났는지와 그래서 무엇을 뜻하는지를 반드시 함께 쓴다.
-- 문장 대신 개조식(명사형 종결)으로 쓰고, 원인·결과·전망은 '→', 방향은 '↑', '↓', 여러 항목은 '·'로 연결한다.
-- 수치(%, bp, 지수, 날짜)는 A·B에 있는 그대로 최대한 살린다. 없는 숫자는 만들지 않는다.
-- 프레임워크 내부 용어는 아래 치환표대로 쉬운 말로 바꾼다. 예: '반증 테스트 LAPSE' → '급변 점검 조건 미충족 → 판단 보류'.
-- 줄 앞에 '·', '-', '•' 같은 글머리표를 붙이지 않는다 (코드가 붙인다).
-- 각 줄은 40자 이내의 완결된 표현이어야 한다. 줄 중간에서 끊기거나 '…'로 끝나면 안 된다.
-- 모든 값의 글자 수 합계는 250자 이내로 한다 (카카오톡 전송 제한).
-- news: AgentNews 핵심 2~3줄. 예: '나스닥 변동폭 0.85% → 기준 1.5% 미달 → 급변 신호 없음'.
-- macro: 현재 거시환경 1~2줄 (B 근거만).
-- up / base / down: 각 시나리오를 '조건 → SOXL 영향' 한 줄로. 예: '인플레↓·금리 안정 → 반도체 강세'.
-- watch: 이번 주 체크할 변수 2~4개를 '·'로 연결한 한 줄.
-
-쉬운 말 치환표 (텔레그램·카카오톡 공통, 왼쪽 표현을 그대로 쓰지 않는다):
-- 반증(Falsifier) 테스트 / 반증 조건 → '시장 급변 여부를 확인하는 점검' (카카오톡: '급변 점검')
+쉬운 말 치환표 (왼쪽 표현을 그대로 쓰지 않는다):
+- 반증(Falsifier) 테스트 / 반증 조건 → '시장 급변 여부를 확인하는 점검'
 - LAPSE / 테스트 불가 / 유예 → '조건이 안 돼 판단 보류'
 - 병리(pathology) 횟수 → '이상 신호 횟수'
-- 베어 스티프닝 → '장기 금리가 단기 금리보다 더 크게 오르는 현상' (카카오톡: '장기금리↑ 더 큼')
+- 베어 스티프닝 → '장기 금리가 단기 금리보다 더 크게 오르는 현상'
 - 불 플래트닝 / 베어 플래트닝 / 불 스티프닝 → 어느 만기 금리가 어느 방향으로 더 움직였는지 풀어 쓴다
 - vindicated / contested → '맞아떨어짐' / '아직 논쟁 중'
 
@@ -177,8 +156,7 @@ SYSTEM_PROMPT = r"""
   ],
   "watch_variables": ["..."],
   "key_implication": "...",
-  "telegram_briefing": {"what_happened":"...","why_it_matters":"...","macro_view":"...","closing":"..."},
-  "kakao": {"news":["..."],"macro":["..."],"up":"...","base":"...","down":"...","watch":"..."}
+  "telegram_briefing": {"what_happened":"...","why_it_matters":"...","macro_view":"...","closing":"..."}
 }
 """.strip()
 
@@ -553,8 +531,6 @@ def normalize_gemini_output(obj: dict) -> dict:
     obj.setdefault("watch_variables", [])
     if not isinstance(obj.get("telegram_briefing"), dict):
         obj["telegram_briefing"] = {}
-    if not isinstance(obj.get("kakao"), dict):
-        obj["kakao"] = {}
     return obj
 
 
@@ -562,19 +538,6 @@ def as_list(v) -> list:
     if isinstance(v, str):
         return [v]
     return v if isinstance(v, list) else []
-
-
-def kakao_ok(kakao: dict) -> bool:
-    """The Kakao block must carry every section so the message is readable on its own."""
-    if not isinstance(kakao, dict):
-        return False
-    kakao["news"] = as_list(kakao.get("news"))
-    kakao["macro"] = as_list(kakao.get("macro"))
-    if not [x for x in kakao["news"] if str(x).strip()]:
-        return False
-    if not [x for x in kakao["macro"] if str(x).strip()]:
-        return False
-    return all(str(kakao.get(k, "")).strip() for k in ("up", "base", "down", "watch"))
 
 
 def korean_quality_ok(obj: dict) -> bool:
@@ -598,7 +561,6 @@ def korean_quality_ok(obj: dict) -> bool:
     if len([x for x in watch if str(x).strip()]) < 3: return False
     if not isinstance(implication, str) or not implication.strip(): return False
     if not all(str(briefing.get(k, '')).strip() for k in ('what_happened','why_it_matters','macro_view')): return False
-    if not kakao_ok(obj.get("kakao")): return False
     all_text = " ".join(map(str, translation + summary + themes + macro + watch + [implication] + scenarios + [briefing]))
     return len(re.findall(r"[가-힣]", all_text)) >= 120
 
@@ -798,8 +760,7 @@ def call_gemini(agent_text: str, macro_context: str) -> dict:
         "상방/중립/하방은 조건부 경로이며 예측 확률이나 매매 추천이 아니다. "
         "SOXL 가격 목표와 매수·매도 지시는 만들지 마라. "
         "telegram_briefing과 scenarios[].story는 경제 전문가가 일반인에게 설명하듯 "
-        "매끄럽게 이어지는 존댓말 문단으로 쓰고, "
-        "kakao는 숫자와 화살표(→, ↑, ↓)를 활용한 개조식으로 전체 250자 이내에 맞춰라."
+        "매끄럽게 이어지는 존댓말 문단으로 써라."
     )
 
     def validate(obj: dict) -> dict:
@@ -812,33 +773,6 @@ def call_gemini(agent_text: str, macro_context: str) -> dict:
         return obj
 
     return gemini_json(SYSTEM_PROMPT, prompt, validate, "translation")
-
-
-KAKAO_COMPRESS_PROMPT = r"""
-당신은 카카오톡 알림 문구를 줄이는 한국어 금융 편집자다.
-입력 JSON의 키와 구조(news, macro, up, base, down, watch)를 그대로 유지하면서 글자 수만 줄인다.
-- 수치와 화살표(→, ↑, ↓)는 최대한 살리고, 수식어·중복 표현부터 줄인다.
-- 의미를 바꾸거나 새로운 사실·숫자를 추가하지 않는다.
-- 각 줄은 완결된 개조식 표현으로 끝내고 '…'로 끝내지 않는다.
-- JSON 객체 하나만 출력한다.
-""".strip()
-
-
-def compress_kakao(kakao: dict, current_len: int) -> dict:
-    """Ask Gemini to shorten the Kakao block instead of cutting sentences mid-way."""
-    target = max(150, KAKAO_CONTENT_TARGET - max(0, current_len - KAKAO_TEXT_LIMIT))
-    prompt = (
-        f"아래 카카오톡 요약을 메시지로 조립하면 {current_len}자로, 전송 제한 "
-        f"{KAKAO_TEXT_LIMIT}자를 넘는다. 모든 값의 글자 수 합계를 {target}자 이내로 줄여라.\n\n"
-        + json.dumps(kakao, ensure_ascii=False)
-    )
-
-    def validate(obj: dict) -> dict:
-        if not kakao_ok(obj):
-            raise ValueError(f"compressed Kakao block is incomplete: {str(obj)[:500]}")
-        return obj
-
-    return gemini_json(KAKAO_COMPRESS_PROMPT, prompt, validate, "Kakao compression")
 
 
 def clean(value) -> str:
@@ -888,69 +822,13 @@ def build_telegram(url: str, target: dt.date, obj: dict) -> str:
     return "\n".join(lines)
 
 
-def kakao_line(value) -> str:
-    """Gemini sometimes adds its own bullet; the layout below adds one already."""
-    return re.sub(r"^(?:[·•*]\s*|-\s+)+", "", clean(value))  # keep "-0.3%" intact
-
-
-def build_kakao(target: dt.date, kakao: dict) -> str:
-    """Compact Kakao summary; Gemini writes the lines, the layout is fixed here."""
-    news = [kakao_line(x) for x in as_list(kakao.get("news")) if kakao_line(x)]
-    macro = [kakao_line(x) for x in as_list(kakao.get("macro")) if kakao_line(x)]
-    lines = [f"📰 SOXL | {target.isoformat()}", "1️⃣ 🗞️ 뉴스"]
-    lines += [f"· {x}" for x in news]
-    lines += ["2️⃣ 🌐 거시"]
-    lines += [f"· {x}" for x in macro]
-    lines += [
-        "3️⃣ 📈 시나리오",
-        f"🟢 {kakao_line(kakao.get('up'))}",
-        f"🟡 {kakao_line(kakao.get('base'))}",
-        f"🔴 {kakao_line(kakao.get('down'))}",
-        f"4️⃣ 👀 체크: {kakao_line(kakao.get('watch'))}",
-    ]
-    return "\n".join(lines)
-
-
-def truncate_lines(text: str, limit: int) -> str:
-    """Last-resort hard limit that drops whole trailing lines instead of cutting mid-line."""
-    if len(text) <= limit:
-        return text
-    kept = []
-    used = 0
-    for line in text.splitlines():
-        extra = len(line) + (1 if kept else 0)
-        if used + extra > limit - 1:
-            break
-        kept.append(line)
-        used += extra
-    return "\n".join(kept).rstrip() + "…"
-
-
-def fit_kakao(target: dt.date, kakao: dict) -> dict:
-    """Have Gemini shorten the Kakao block while it is over the send limit."""
-    for _ in range(KAKAO_COMPRESS_ROUNDS):
-        length = len(build_kakao(target, kakao))
-        if length <= KAKAO_TEXT_LIMIT:
-            break
-        print(f"Kakao draft is {length}/{KAKAO_TEXT_LIMIT} chars; asking Gemini to shorten.", file=sys.stderr)
-        try:
-            kakao = compress_kakao(kakao, length)
-        except Exception as exc:
-            print(f"Kakao compression failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-            break
-    return kakao
-
-
 def build_outputs(url: str, target: dt.date, obj: dict) -> dict[str, str]:
     """
     Notification formatting:
     - Telegram: expert-to-layperson narrative briefing.
-    - KakaoTalk: numbers + arrows summary within the 380-char limit.
     """
     obj = normalize_gemini_output(obj)
-    telegram = build_telegram(url, target, obj)
-    kaka = truncate_lines(build_kakao(target, obj.get("kakao") or {}), KAKAO_TEXT_LIMIT)
-    return {"telegram": telegram, "kakaotalk": kaka}
+    return {"telegram": build_telegram(url, target, obj)}
 
 
 def send_telegram(text: str) -> None:
@@ -970,65 +848,12 @@ def send_telegram(text: str) -> None:
         r.raise_for_status()
 
 
-def refresh_kakao_access_token() -> str:
-    client_id = os.getenv("KAKAO_REST_API_KEY", "").strip()
-    client_secret = os.getenv("KAKAO_CLIENT_SECRET", "").strip()
-    refresh_token = os.getenv("KAKAO_REFRESH_TOKEN", "").strip()
-    if not client_id or not refresh_token:
-        raise RuntimeError(
-            "Kakao secrets are missing: KAKAO_REST_API_KEY and KAKAO_REFRESH_TOKEN."
-        )
-    data = {
-        "grant_type": "refresh_token",
-        "client_id": client_id,
-        "refresh_token": refresh_token,
-    }
-    if client_secret:
-        data["client_secret"] = client_secret
-    r = requests.post(KAKAO_TOKEN_URL, data=data, timeout=25)
-    r.raise_for_status()
-    body = r.json()
-    access_token = body.get("access_token")
-    if not access_token:
-        raise RuntimeError("Kakao token response did not contain access_token.")
-    if body.get("refresh_token"):
-        # Kakao only issues a new refresh token when the current one has less than
-        # a month left. The stored secret cannot be updated from here, so warn.
-        NOTICES.append(
-            "카카오 refresh token 만료가 1개월 이내로 다가왔습니다. "
-            "PC에서 kakao_sender.py auth로 재인증한 뒤 GitHub Secret "
-            "KAKAO_REFRESH_TOKEN을 새 값으로 바꿔 주세요."
-        )
-    return access_token
-
-
-def send_kakao(text: str) -> None:
-    access = refresh_kakao_access_token()
-    compact = text[:KAKAO_TEXT_LIMIT]
-    template = {
-        "object_type": "text",
-        "text": compact,
-        "link": {
-            "web_url": "https://agentnews.md/finance",
-            "mobile_web_url": "https://agentnews.md/finance",
-        },
-    }
-    r = requests.post(
-        KAKAO_SEND_URL,
-        headers={"Authorization": f"Bearer {access}"},
-        data={"template_object": json.dumps(template, ensure_ascii=False)},
-        timeout=25,
-    )
-    r.raise_for_status()
-
-
 def main() -> int:
     today = target_date()
     url, agent_text = fetch_with_retry(today)
     if not url:
         payload = {
             "telegram": f"📰 AgentNews 00:00 UTC\n{agent_text}",
-            "kakaotalk": "AgentNews 00:00 UTC 원문을 확인할 수 없어 번역을 생략했습니다.",
         }
     else:
         # Save only the AgentNews source for debugging/audit.
@@ -1048,14 +873,12 @@ def main() -> int:
             if macro_errors:
                 print("Macro source warnings: " + " | ".join(macro_errors), file=sys.stderr)
             result = call_gemini(agent_text, macro_context)
-            result["kakao"] = fit_kakao(today, result["kakao"])
             payload = build_outputs(url, today, result)
             print("Gemini Korean translation completed.", file=sys.stderr)
         except Exception as exc:
             print(f"Gemini translation failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             payload = {
                 "telegram": f"📰 AgentNews 00:00 UTC | {today.isoformat()}\nGemini 한국어 번역에 실패했습니다. 원문 외의 데이터를 사용하지 않았습니다.\n원문: {url}",
-                "kakaotalk": "Gemini 번역 실패: AgentNews 외 데이터는 사용하지 않았습니다.",
             }
 
     out = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -1073,15 +896,6 @@ def main() -> int:
     except Exception as exc:
         errors.append(f"Telegram: {type(exc).__name__}: {exc}")
 
-    try:
-        print(f"Kakao report length: {len(payload['kakaotalk'])}/{KAKAO_TEXT_LIMIT}", file=sys.stderr)
-        print("Sending KakaoTalk...", file=sys.stderr)
-        send_kakao(payload["kakaotalk"])
-        delivered.append("Kakao")
-        print("KakaoTalk send completed.", file=sys.stderr)
-    except Exception as exc:
-        errors.append(f"Kakao: {type(exc).__name__}: {exc}")
-
     print(out)
     for e in errors:
         print(f"::warning::{e}")
@@ -1096,8 +910,6 @@ def main() -> int:
         # Nothing reached the user: fail so the next automatic run retries.
         print("\n".join(errors), file=sys.stderr)
         return 1
-    # At least one channel delivered: count today's report as sent so the backup
-    # schedules do not resend it (a failed channel is reported via the notice).
     print(f"Delivered via: {', '.join(delivered)}", file=sys.stderr)
     return 0
 
